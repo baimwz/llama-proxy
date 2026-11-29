@@ -624,3 +624,45 @@ async def test_stop_noop_when_server_off(app_env, lan_remote):
     assert body["ok"] is True
     assert body["immediate"] is False
     assert not app["power"].stop_pending
+
+
+async def test_stop_refused_during_maintenance(app_env, lan_remote):
+    app, client = app_env
+    _setup_keys(app)
+    await app["power"].set_maintenance(True)
+    resp = await client.post("/stop")  # no key, LAN -> identity "anton"
+    assert resp.status == 409
+    body = await resp.json()
+    assert body["ok"] is False
+    assert "Wartungsmodus" in body["message"]
+    assert not app["power"].stop_pending
+    # lifting the mode re-enables the normal stop path
+    await app["power"].set_maintenance(False)
+    app["power"].note_user_activity("anton")
+    resp = await client.post("/stop")
+    assert resp.status == 200
+    assert app["power"].stop_pending
+
+
+async def test_status_includes_maintenance(app_env):
+    app, client = app_env
+    body = await (await client.get("/status")).json()
+    assert body["maintenance"] is False
+    await app["power"].set_maintenance(True)
+    body = await (await client.get("/status")).json()
+    assert body["maintenance"] is True
+    await app["power"].set_maintenance(False)
+
+
+async def test_maintenance_button_admin_only(app_env):
+    app, client = app_env
+    admin = await (await client.get("/admin")).text()
+    personal = await (await client.get("/")).text()
+    # the 4th button lives on the admin page only (personal page: read-only)
+    assert 'id="maintenance-btn"' in admin
+    assert "initMaintenance" in admin
+    assert 'id="maintenance-btn"' not in personal
+    assert "initMaintenance" not in personal
+    # both pages surface the active state as a note
+    assert "Wartungsmodus aktiv" in admin
+    assert "Wartungsmodus aktiv" in personal

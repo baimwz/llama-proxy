@@ -118,3 +118,35 @@ async def test_admin_wake_endpoint(app_env):
     body = await resp.json()
     assert body["state"] == "ready"
     assert body["boot_seconds"] is not None
+
+
+async def test_admin_maintenance_toggle(app_env):
+    app, client = app_env
+    app["cfg"].proxy.master_api_key = "mkey"
+    h = {"Authorization": "Bearer mkey"}
+
+    # not master -> 403
+    resp = await client.post("/admin/maintenance", json={"enabled": True})
+    assert resp.status == 403
+
+    # missing / non-bool field -> 400
+    resp = await client.post("/admin/maintenance", json={}, headers=h)
+    assert resp.status == 400
+    resp = await client.post("/admin/maintenance", json={"enabled": "yes"}, headers=h)
+    assert resp.status == 400
+
+    # enable -> flag set (and the server stays ready)
+    resp = await client.post("/admin/maintenance", json={"enabled": True}, headers=h)
+    assert resp.status == 200
+    body = await resp.json()
+    assert body["maintenance"] is True
+    assert body["state"] == "ready"
+    assert app["power"].maintenance
+    assert "Wartungsmodus aktiv" in body["message"]
+
+    # disable -> flag cleared
+    resp = await client.post("/admin/maintenance", json={"enabled": False}, headers=h)
+    assert resp.status == 200
+    body = await resp.json()
+    assert body["maintenance"] is False
+    assert not app["power"].maintenance

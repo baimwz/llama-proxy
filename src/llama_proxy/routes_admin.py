@@ -115,6 +115,43 @@ async def wake_server(request: web.Request) -> web.Response:
     )
 
 
+async def maintenance_set(request: web.Request) -> web.Response:
+    """POST: enable/disable maintenance mode (master key).
+
+    While active the server stays on for good: the idle watchdog no longer
+    powers it off and "Server abschalten" is refused. Enabling clears
+    pending shutdown consents and starts a wake if the server is off.
+    Body: ``{"enabled": true|false}``.
+    """
+    if not _master(request):
+        return err("master API key required", 403)
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return err("body must be valid JSON", 400)
+    if not isinstance(body, dict) or "enabled" not in body:
+        return err("field 'enabled' (true/false) is required", 400)
+    enabled = body["enabled"]
+    if not isinstance(enabled, bool):
+        return err("field 'enabled' must be a boolean", 400)
+    power = request.app["power"]
+    try:
+        await power.set_maintenance(enabled)
+    except Exception as exc:  # noqa: BLE001
+        return err(f"could not change maintenance mode: {exc}", 500)
+    if power.maintenance:
+        message = "Wartungsmodus aktiv – Server bleibt dauerhaft an, Abschaltung ist gesperrt."
+    else:
+        message = "Wartungsmodus beendet – Idle-Abschaltung ist wieder möglich."
+    return web.json_response(
+        {
+            "maintenance": power.maintenance,
+            "state": power.state.value,
+            "message": message,
+        }
+    )
+
+
 async def usage_view(request: web.Request) -> web.Response:
     if not _master(request):
         return err("master API key required", 403)
@@ -142,3 +179,4 @@ def setup(app: web.Application) -> None:
     app.router.add_delete("/admin/keys/{name}", keys_remove)
     app.router.add_get("/admin/usage", usage_view)
     app.router.add_post("/admin/wake", wake_server)
+    app.router.add_post("/admin/maintenance", maintenance_set)

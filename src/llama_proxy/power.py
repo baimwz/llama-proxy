@@ -6,11 +6,13 @@ States: OFF -> WAKING -> READY -> SHUTTING_DOWN -> OFF
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import socket
 import time
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
+from pathlib import Path
 from urllib.parse import urlparse
 
 from .config import Config
@@ -185,6 +187,14 @@ class PowerManager:
                 self._pre_shutdown = lambda: ssh.run(p.pre_shutdown_command)
         if self._power_on is None and self._power_off is None:
             log.info("no power backend configured - assuming the LLM server is always on")
+        # Maintenance mode (Wartungsmodus): while active the server stays on
+        # for good - the idle watchdog no longer powers it off and
+        # "Server abschalten" is refused. The flag survives proxy restarts
+        # (persisted next to keys.json) and is toggled by the admin button.
+        self._maintenance_file = Path(cfg.usage.data_dir) / "maintenance.json"
+        self._maintenance = self._load_maintenance()
+        if self._maintenance:
+            log.info("maintenance mode restored from %s", self._maintenance_file)
 
     # -- activity / idle ----------------------------------------------------
 
@@ -306,7 +316,11 @@ class PowerManager:
         user is active) and no jobs are queued or running. A new job by the
         same user cancels their intent - using the server again means they
         want it to stay on (see ``note_user_activity``).
+
+        Refused while maintenance mode is active (the server must stay on).
         """
+        if self._maintenance:
+            raise PowerError("Wartungsmodus ist aktiv – Abschalten ist gesperrt")
         self._stop_intents[user] = time.time()
         log.info(
             "stop requested by %s (consented: %s)",
@@ -328,6 +342,54 @@ class PowerManager:
     def stop_pending(self) -> bool:
         """True while at least one stop intent is registered."""
         return bool(self._stop_intents)
+
+    # -- maintenance mode (Wartungsmodus) ------------------------------------
+
+    @property
+    def maintenance(self) -> bool:
+        """True while maintenance mode is active (the server must stay on)."""
+        return self._maintenance
+
+    def _load_maintenance(self) -> bool:
+        try:
+            return bool(json.loads(self._maintenance_file.read_text()).get("enabled"))
+        except (OSError, ValueError):
+            return False
+
+    def _save_maintenance(self) -> None:
+        try:
+            self._maintenance_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._maintenance_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"enabled": self._maintenance}))
+            tmp.replace(self._maintenance_file)
+        except OSError:
+            log.exception("could not persist maintenance mode flag")
+
+    async def set_maintenance(self, on: bool) -> bool:
+        """Enable/disable maintenance mode (the admin button).
+
+        While active the server stays on for good: ``request_stop`` and the
+        idle watchdog both refuse to power it off. Enabling also clears
+        pending shutdown consents (they contradict "keep it on") and starts
+        a wake if the server is currently off. The flag is persisted and
+        survives proxy restarts.
+        """
+        if on == self._maintenance:
+            return self._maintenance
+        self._maintenance = on
+        if on:
+            if self._stop_intents:
+                log.info(
+                    "maintenance enabled: clearing stop intents of %s",
+                    ", ".join(sorted(self._stop_intents)),
+                )
+            self._stop_intents.clear()
+            if self.state is ProxyState.OFF:
+                log.info("maintenance enabled: server is off -> starting wake")
+                await self.request_wake()
+        log.info("maintenance mode %s", "enabled" if on else "disabled")
+        self._save_maintenance()
+        return self._maintenance
 
     # -- readiness ----------------------------------------------------------
 
@@ -434,6 +496,9 @@ class PowerManager:
     async def shutdown(self) -> None:
         if self.state is not ProxyState.READY:
             return
+        if self._maintenance:
+            log.info("shutdown skipped: maintenance mode is active")
+            return
         # the idle period ends at the moment we shut the server down
         self._close_gap(time.time() - self._gap_start)
         if self._power_off is None:
@@ -521,10 +586,13 @@ class PowerManager:
             blocked = self.stop_blocked_by(window) if consented else []
             early_stop = bool(consented) and not blocked
             # normal idle timeout, OR early shutdown: everyone active within
-            # the window pressed "Server abschalten" (and nothing is running)
+            # the window pressed "Server abschalten" (and nothing is running).
+            # Both are blocked while maintenance mode is active: the server
+            # must stay on.
             if (
                 self.state is ProxyState.READY
                 and not busy
+                and not self._maintenance
                 and (self.idle_seconds >= window or early_stop)
             ):
                 if early_stop and self.idle_seconds < window:

@@ -13,6 +13,7 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
 │  • wake-on-request  (Wake-on-LAN)                                                │
 │  • idle shutdown      (SSH `sudo poweroff` after 20 min, configurable)           │
 │  • consented shutdown (per-user „Server abschalten", all active agree)           │
+│  • maintenance mode (server stays on – idle & stop shutdown blocked)             │
 │  • prefill scheduler  (large prompts run exclusively)                            │
 │  • local token counting (HuggingFace tokenizers, heuristic fallback)             │
 │  • web UI (personal + admin), 12 h load graph, Prometheus /metrics               │
@@ -38,6 +39,11 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
     records a per-user shutdown intent; the host powers off as soon as
     *every* user active within the idle window has consented and nothing is
     queued or running – new activity by a consenting user cancels their intent
+  - **maintenance mode**: `POST /admin/maintenance` (web: „Wartungsmodus"
+    button on the admin page) keeps the server on for good – the idle
+    watchdog and `POST /stop` are both blocked while active, pending stop
+    intents are cleared, and the server is woken up if it is off. The flag
+    is persisted (`data/maintenance.json`) and survives proxy restarts
   - the next request sends a **Wake-on-LAN** magic packet and polls the
     llama.cpp `/health` endpoint until the model is loaded
   - while the server boots, streaming clients wait on a live SSE stream with
@@ -98,6 +104,7 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
 | PATCH  | `/admin/keys/{name}`| **master key** – update limits / priority / disable |
 | DELETE | `/admin/keys/{name}`| **master key** – remove a user                   |
 | GET    | `/admin/usage`      | **master key** – per-user totals (`?days=N`)     |
+| POST   | `/admin/maintenance`| **master key** – enable/disable maintenance mode (`{"enabled": bool}`) |
 
 ## Web UI
 
@@ -106,8 +113,8 @@ endpoints above, refreshed every 15 s with a 1 s local tick for counters:
 
 | Page | Who | Shows |
 |---|---|---|
-| `/` (personal) | any valid key, or the configured LAN fallback | live status, wake/stop buttons, 12 h load graph, my usage (7/30/90 days), today's server-on time split |
-| `/admin` | master key only | the same status + graph, all users (sums and per day), key list with limits |
+| `/` (personal) | any valid key, or the configured LAN fallback | live status, wake/stop buttons, 12 h load graph, my usage (7/30/90 days), today's server-on time split, maintenance-mode note (read-only) |
+| `/admin` | master key only | the same status + graph, all users (sums and per day), key list with limits, Wartungsmodus button |
 
 **Identity (fail closed):** a valid key always wins. Without a key, requests
 whose source IP matches `proxy.lan_prefix` get the `lan_fallback_user`
@@ -134,7 +141,12 @@ moment the last job finishes.
 **Buttons:** `Server wecken` (`POST /wake`, non-blocking – the 15 s poll
 picks up the state change), `Server abschalten` (`POST /stop`, identity
 required, per-user consent – see sleep/wake below),
-`Abschaltung zurücksetzen` (`POST /reset-idle`).
+`Abschaltung zurücksetzen` (`POST /reset-idle`). The admin page has a
+fourth button, `Wartungsmodus` (`POST /admin/maintenance`, master key):
+while active it is highlighted, shows „Wartungsmodus beenden", and the
+status line replaces the shutdown countdown with „Wartungsmodus aktiv –
+Abschaltung gesperrt, Server bleibt dauerhaft an". The personal page
+shows that note read-only (no button).
 
 **12 h load graph:** GPU busy seconds in 5-minute buckets over the last
 12 hours (rolling window). Buckets are aligned to 5-minute epoch boundaries,
@@ -377,6 +389,14 @@ OFF ── first request ──▶ WAKING (WoL + health poll) ──▶ READY
   activity by a consenting user cancels their intent – using the server
   again means it should stay on. Consents are cleared after a successful
   shutdown and on the next boot.
+- **Maintenance mode (Wartungsmodus):** toggled by the admin button
+  (`POST /admin/maintenance`, master key, `{"enabled": true|false}`).
+  While active the server stays on for good: the idle watchdog does not
+  power it off, `POST /stop` is refused (`409`), pending shutdown consents
+  are cleared, and if the server is off a wake is started. `/status`
+  reports the state in the `maintenance` field. The flag is persisted in
+  `data/maintenance.json` and survives proxy restarts. Disabling it
+  re-enables the normal idle shutdown immediately.
 - The proxy keeps a live picture of the server's state: if the host stops
   answering unexpectedly (crash, manual power-off), the state goes back to
   `off` within a few seconds, and a request that hits a dead connection right
@@ -392,6 +412,7 @@ nothing is broken. The only disk writes are:
 
 - `data/usage.json` – one small atomic write per flush interval (default 60 s)
 - `data/tokenizer.json` – one download on first start (~3 MB)
+- `data/maintenance.json` – only when the maintenance mode is toggled
 - the config file, only when you edit it
 
 On an SD card (Raspberry Pi) that keeps wear negligible. If you want zero

@@ -677,3 +677,147 @@ async def test_pre_shutdown_failure_still_powers_off(tmp_path):
     # pre-shutdown failed but we still powered off (host stops guests anyway)
     assert order == ["pre", "off"]
     assert pm.state is ProxyState.OFF
+
+
+# --- maintenance mode (Wartungsmodus) ---------------------------------------
+
+
+async def test_maintenance_flag_persists_across_restarts(tmp_path):
+    data_dir = {"data_dir": str(tmp_path / "data")}
+    fake = FakeLLM()
+    pm = make_pm(tmp_path, fake, usage=data_dir)
+    assert not pm.maintenance
+    await pm.set_maintenance(True)
+    assert pm.maintenance
+    # "restart": a fresh manager on the same data dir must restore the flag
+    pm2 = make_pm(tmp_path, FakeLLM(), usage=data_dir)
+    assert pm2.maintenance
+    await pm2.set_maintenance(False)
+    assert not pm2.maintenance
+    pm3 = make_pm(tmp_path, FakeLLM(), usage=data_dir)
+    assert not pm3.maintenance
+
+
+async def test_maintenance_blocks_idle_shutdown(tmp_path):
+    fake = FakeLLM()
+    # unresolvable host -> off-verification (ping) fails fast, like a real poweroff
+    pm = make_pm(
+        tmp_path, fake,
+        usage={"data_dir": str(tmp_path / "data")},
+        proxy={"idle_timeout_s": 0.05},
+        llm={"base_url": "http://nonexistent.invalid:8080"},
+    )
+    off_calls: list[int] = []
+
+    async def power_off() -> None:
+        off_calls.append(1)
+
+    pm.set_backends(power_off=power_off)
+    pm.mark_ready()
+    await pm.set_maintenance(True)
+    task = asyncio.create_task(pm.idle_watchdog(lambda: False, interval=0.05))
+    try:
+        await asyncio.sleep(0.3)
+    finally:
+        task.cancel()
+    assert pm.state is ProxyState.READY  # watchdog must NOT power off
+    assert off_calls == []
+    # lifting the mode lets the watchdog shut the server down again
+    await pm.set_maintenance(False)
+    task = asyncio.create_task(pm.idle_watchdog(lambda: False, interval=0.05))
+    try:
+        for _ in range(200):
+            if pm.state is ProxyState.OFF:
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        task.cancel()
+    assert pm.state is ProxyState.OFF
+    assert off_calls == [1]
+
+
+async def test_maintenance_blocks_consented_shutdown(tmp_path):
+    """Even a fully consented early shutdown is blocked in maintenance mode."""
+    fake = FakeLLM()
+    pm = make_pm(
+        tmp_path, fake,
+        usage={"data_dir": str(tmp_path / "data")},
+        proxy={"idle_timeout_s": 1200.0},
+    )
+    off_calls: list[int] = []
+
+    async def power_off() -> None:
+        off_calls.append(1)
+
+    pm.set_backends(power_off=power_off)
+    pm.mark_ready()
+    pm.note_user_activity("anton")
+    pm.request_stop("anton")
+    assert pm.stop_pending and pm.stop_blocked_by(1200.0) == []
+    await pm.set_maintenance(True)
+    assert not pm.stop_pending  # enabling clears the consents
+    task = asyncio.create_task(pm.idle_watchdog(lambda: False, interval=0.05))
+    try:
+        await asyncio.sleep(0.3)
+    finally:
+        task.cancel()
+    assert pm.state is ProxyState.READY
+    assert off_calls == []
+
+
+async def test_request_stop_refused_during_maintenance(tmp_path):
+    fake = FakeLLM()
+    pm = make_pm(tmp_path, fake, usage={"data_dir": str(tmp_path / "data")})
+    pm.mark_ready()
+    await pm.set_maintenance(True)
+    with pytest.raises(PowerError):
+        pm.request_stop("anton")
+    assert not pm.stop_pending
+    # lifting the mode re-enables the stop path
+    await pm.set_maintenance(False)
+    pm.request_stop("anton")
+    assert pm.stop_pending
+
+
+async def test_maintenance_enable_wakes_off_server(tmp_path):
+    fake = FakeLLM(ready_after=2)
+    pm = make_pm(
+        tmp_path, fake,
+        usage={"data_dir": str(tmp_path / "data")},
+        llm={"health_interval_s": 0.01, "boot_timeout_s": 5},
+    )
+    on_calls: list[int] = []
+
+    async def power_on() -> None:
+        on_calls.append(1)
+
+    pm.set_backends(power_on=power_on)
+    pm.state = ProxyState.OFF
+    await pm.set_maintenance(True)
+    for _ in range(500):
+        if pm.state is ProxyState.READY:
+            break
+        await asyncio.sleep(0.02)
+    assert pm.state is ProxyState.READY  # enabling woke the server
+    assert len(on_calls) >= 1
+
+
+async def test_maintenance_enable_clears_stop_intents(tmp_path):
+    fake = FakeLLM()
+    pm = make_pm(tmp_path, fake, usage={"data_dir": str(tmp_path / "data")})
+    pm.mark_ready()
+    pm.request_stop("anton")
+    assert pm.stop_pending
+    await pm.set_maintenance(True)
+    assert not pm.stop_pending
+    assert pm.maintenance
+
+
+def test_maintenance_load_tolerates_missing_or_broken_file(tmp_path):
+    data_dir = {"data_dir": str(tmp_path / "data")}
+    pm = make_pm(tmp_path, FakeLLM(), usage=data_dir)
+    f = pm._maintenance_file
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("not json at all")
+    pm2 = make_pm(tmp_path, FakeLLM(), usage=data_dir)
+    assert not pm2.maintenance  # broken file -> safe default (off)

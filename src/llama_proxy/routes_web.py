@@ -144,6 +144,8 @@ async def status_view(request: web.Request) -> web.Response:
             # (users active within the idle window, sorted)
             "stop_pending": power.stop_pending,
             "stop_waiting_for": power.stop_blocked_by(timeout_s),
+            # Wartungsmodus (admin button): server stays on, shutdown blocked
+            "maintenance": power.maintenance,
             "last_boot_s": power.last_boot_s,
             "queue": {
                 "active": len(active),
@@ -245,6 +247,19 @@ async def stop_server(request: web.Request) -> web.Response:
             401,
             login_required=True,
         )
+    if power.maintenance:
+        return web.json_response(
+            {
+                "ok": False,
+                "immediate": False,
+                "waiting_for": [],
+                "message": (
+                    "Wartungsmodus ist aktiv – Abschalten ist gesperrt. "
+                    "Wartungsmodus zuerst über die Admin-Seite beenden."
+                ),
+            },
+            status=409,
+        )
     if power.state is not ProxyState.READY:
         return web.json_response(
             {
@@ -339,6 +354,7 @@ button { padding: .55rem .9rem; font-size: .95rem; border-radius: 8px;
          cursor: pointer; }
 button.secondary { background: #fff; color: var(--ink); border-color: var(--line); }
 button.danger { background: var(--bad); border-color: var(--bad); }
+button.active { background: var(--warn); border-color: var(--warn); }
 .error { color: var(--bad); min-height: 1.2em; }
 .muted { color: var(--muted); }
 select { padding: .4rem .5rem; border: 1px solid var(--line); border-radius: 8px;
@@ -450,10 +466,23 @@ function paintStatus() {
   document.getElementById("st-idle").textContent = fmtMMSS(idle);
   document.getElementById("st-boot").textContent =
     d.last_boot_s != null ? "letzte Boot-Zeit: " + fmtSecs(d.last_boot_s) : "–";
-  document.getElementById("st-shutdown").textContent =
-    d.up ? fmtMMSS(shutdown) : "–";
-  document.getElementById("st-pause").textContent =
-    d.up && busy ? "· Jobs aktiv – Idle-Zeit und Abschaltung pausiert" : "";
+  // Wartungsmodus (admin button): shutdown is blocked -> no countdown,
+  // the note says so (read-only on the personal page).
+  if (d.maintenance) {
+    document.getElementById("st-shutdown").textContent = "–";
+    document.getElementById("st-pause").textContent =
+      " · Wartungsmodus aktiv – Abschaltung gesperrt, Server bleibt dauerhaft an";
+  } else {
+    document.getElementById("st-shutdown").textContent =
+      d.up ? fmtMMSS(shutdown) : "–";
+    document.getElementById("st-pause").textContent =
+      d.up && busy ? "· Jobs aktiv – Idle-Zeit und Abschaltung pausiert" : "";
+  }
+  const mBtn = document.getElementById("maintenance-btn");
+  if (mBtn) {
+    mBtn.classList.toggle("active", !!d.maintenance);
+    mBtn.textContent = d.maintenance ? "Wartungsmodus beenden" : "Wartungsmodus";
+  }
   const stopEl = document.getElementById("st-stop");
   if (stopEl) {
     if (d.stop_pending) {
@@ -612,6 +641,48 @@ function initStop() {
       let b = {};
       try { b = await r.json(); } catch (e) { /* ignore */ }
       msg.textContent = (b && b.message) || (r.ok ? "OK" : "Fehler (" + r.status + ")");
+      refreshShared();
+    } catch (e) {
+      msg.textContent = "Fehler: " + e;
+    }
+    btn.disabled = false;
+  });
+}
+"""
+
+# "Wartungsmodus" (admin only): the server stays on for good while active -
+# idle shutdown and "Server abschalten" are blocked, and the server is woken
+# up if it is off (Anton 28.11.). Toggled via POST /admin/maintenance.
+_MAINTENANCE_JS = """
+function initMaintenance() {
+  const btn = document.getElementById("maintenance-btn");
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    const active = btn.classList.contains("active");
+    const text = active
+      ? "Wartungsmodus beenden? Der Server darf dann wieder nach der " +
+        "Idle-Zeit abschalten."
+      : "Wartungsmodus einschalten? Der Server bleibt dann dauerhaft an: " +
+        "Idle-Abschaltung und 'Server abschalten' sind gesperrt. " +
+        "Ist der Server aus, wird er geweckt.";
+    if (!confirm(text)) return;
+    btn.disabled = true;
+    const msg = document.getElementById("action-msg");
+    msg.textContent = "Wechsle Wartungsmodus …";
+    try {
+      const key = localStorage.getItem(KEY_SLOT);
+      const headers = { "Content-Type": "application/json" };
+      if (key) headers.Authorization = "Bearer " + key;
+      const r = await fetch("/admin/maintenance", {
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify({ enabled: !active }),
+      });
+      let b = {};
+      try { b = await r.json(); } catch (e) { /* ignore */ }
+      const fallback = r.ok ? "OK" : "Fehler (" + r.status + ")";
+      msg.textContent =
+        (b && (b.message || (b.error && b.error.message))) || fallback;
       refreshShared();
     } catch (e) {
       msg.textContent = "Fehler: " + e;
@@ -931,6 +1002,7 @@ $("days-select").addEventListener("change", (e) => {
 });
 initWake();
 initStop();
+initMaintenance();
 refresh();
 setInterval(refresh, 15000);
 """
@@ -982,6 +1054,8 @@ _ADMIN_HTML = """<!doctype html>
       <button id="wake-btn" type="button">Server wecken</button>
       <button id="stop-btn" type="button" class="danger">Server abschalten</button>
       <button id="idle-reset-btn" type="button" class="secondary">Abschaltung zurücksetzen</button>
+      <button id="maintenance-btn" type="button" class="secondary"
+        title="Server bleibt dauerhaft an – Abschaltung wird gesperrt.">Wartungsmodus</button>
       <span id="action-msg" class="muted"></span>
     </p>
   </section>
@@ -1067,6 +1141,7 @@ _ADMIN_HTML = """<!doctype html>
   llama-proxy · <a href="/">persönliche Seite</a> · <a href="/ui">Status (alt)</a>
 </footer>
 <script>__STATUS_JS__
+__MAINTENANCE_JS__
 __ADMIN_JS__</script>
 </body>
 </html>
@@ -1077,6 +1152,9 @@ PERSONAL_HTML = (
         "__PERSONAL_JS__", _PERSONAL_JS
     )
 )
-ADMIN_HTML = _ADMIN_HTML.replace("__CSS__", _CSS).replace("__STATUS_JS__", _STATUS_JS).replace(
-    "__ADMIN_JS__", _ADMIN_JS
+ADMIN_HTML = (
+    _ADMIN_HTML.replace("__CSS__", _CSS)
+    .replace("__STATUS_JS__", _STATUS_JS)
+    .replace("__MAINTENANCE_JS__", _MAINTENANCE_JS)
+    .replace("__ADMIN_JS__", _ADMIN_JS)
 )

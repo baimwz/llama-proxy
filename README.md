@@ -485,8 +485,11 @@ bill-accurate metering.
 - **Solar model** – in-house implementation (solar position per
   Meeus/Grena, plane-of-array beam + isotropic diffuse + ground reflection,
   cell temperature `T_cell = T_amb + 0.03·POA` per Ross, module temperature
-  coefficient, inverter clipping at `inverter_power_w`): no external
-  dependencies, MIT-licensed.
+  coefficient, inverter clipping): no external dependencies, MIT-licensed.
+  The plant is a list of **arrays** (`[[pv.arrays]]`), each with its own
+  azimuth (0=N, 90=E, 180=S, 270=W), tilt (0 = flat), DC size and inverter
+  rating — e.g. east + west + a flat south string — and their AC output is
+  summed.
 - **Battery** – 30 kWh usable, never below `soc_min_pct` (10 %), charged to
   `soc_target_pct` (50 %) by 05:00; household baseline `household_kwh_day`
   (12 kWh/day) is subtracted from the surplus.
@@ -543,8 +546,7 @@ Key settings:
 | `users.default_tokens_per_day` | 0 | per-day token limit for new keys (0 = unlimited) |
 | `pv.enabled` | **false** | turn the PV forecast + cost quota on (opt-in) |
 | `pv.latitude` / `pv.longitude` | 52.52 / 13.40 | your plant location (placeholders – set yours) |
-| `pv.azimuth_deg` / `pv.tilt_deg` | 180 / 35 | panel orientation / tilt |
-| `pv.dc_power_w` / `pv.inverter_power_w` | 800 / 800 | installed DC / inverter output power |
+| `pv.arrays` | 1 × 800 Wp S/35° | **one `[[pv.arrays]]` table per array**: `azimuth_deg` (0=N, 90=E, 180=S, 270=W), `tilt_deg` (0 = flat), `dc_power_w`, `inverter_power_w`; output is summed |
 | `pv.battery_kwh` / `pv.soc_target_pct` | 30.0 / 50.0 | usable battery size / 05:00 charge target |
 | `pv.household_kwh_day` | 12.0 | household baseline (kWh/day) |
 | `pv.safety_factor` | 0.7 | fraction of the forecast surplus granted as quota |

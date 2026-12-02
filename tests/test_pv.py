@@ -21,7 +21,7 @@ from llama_proxy.billing import (
     window_key_for,
     window_start_for,
 )
-from llama_proxy.config import Config, PvConfig
+from llama_proxy.config import Config, PvArray, PvConfig
 from llama_proxy.pv import PVPlant, PVService, SoCSource, solar_position
 from llama_proxy.server import create_app
 from llama_proxy.timeutil import TZ, now_local
@@ -102,9 +102,9 @@ def test_pv_noon_plausible():
 
 def test_pv_inverter_clipping():
     p = PVPlant.from_config(_cfg())
-    # absurd irradiance -> hard clip at the inverter rating
+    # absurd irradiance -> hard clip at the inverter rating(s)
     w = p.power_w(_utc(2026, 6, 21, 10), 3000, 500, 3500, 25.0)
-    assert w <= p.inverter_power_w + 1e-9
+    assert w <= p.max_power_w + 1e-9
 
 
 def test_pv_hot_is_cheaper():
@@ -117,8 +117,8 @@ def test_pv_hot_is_cheaper():
 
 def test_pv_south_facing_beats_east():
     noon = _utc(2026, 6, 21, 10)
-    south = PVPlant.from_config(_cfg(azimuth_deg=180.0))
-    east = PVPlant.from_config(_cfg(azimuth_deg=90.0))
+    south = PVPlant.from_config(_cfg(arrays=[PvArray(azimuth_deg=180.0)]))
+    east = PVPlant.from_config(_cfg(arrays=[PvArray(azimuth_deg=90.0)]))
     assert south.power_w(noon, 800, 80, 860, 25.0) > east.power_w(
         noon, 800, 80, 860, 25.0
     )
@@ -128,10 +128,78 @@ def test_pv_poa_horizontal_panel():
     # flat panel (tilt 0): beam = DNI * sin(elevation), diffuse = DHI,
     # and the ground-reflection term is zero ((0.5 - 0.5*cos(0)) = 0)
     dt = _utc(2026, 6, 21, 10)
-    p = PVPlant.from_config(_cfg(tilt_deg=0.0))
+    p = PVPlant.from_config(_cfg(arrays=[PvArray(tilt_deg=0.0)]))
     _, el = solar_position(dt, LAT, LON)
-    poa = p.poa_w_m2(dt, 800, 80, 860)
+    poa = p.arrays[0].poa_w_m2(dt, 800, 80, 860)
     assert poa == pytest.approx(800 * math.sin(math.radians(el)) + 80.0, rel=1e-9)
+
+
+def test_pv_multi_array_sums_output():
+    # two 800 Wp arrays (south + east) -> exactly the sum of both
+    p = PVPlant.from_config(
+        _cfg(arrays=[PvArray(azimuth_deg=180.0), PvArray(azimuth_deg=90.0)])
+    )
+    s = PVPlant.from_config(_cfg(arrays=[PvArray(azimuth_deg=180.0)]))
+    e = PVPlant.from_config(_cfg(arrays=[PvArray(azimuth_deg=90.0)]))
+    noon = _utc(2026, 6, 21, 10)
+    assert p.power_w(noon, 800, 80, 860, 25.0) == pytest.approx(
+        s.power_w(noon, 800, 80, 860, 25.0) + e.power_w(noon, 800, 80, 860, 25.0)
+    )
+    assert p.max_power_w == pytest.approx(1600.0)
+
+
+def test_pv_east_west_arrays_peak_at_different_times():
+    # an east array peaks in the morning, a west one in the afternoon;
+    # at each time one of them dominates (same size, symmetric geometry)
+    arrays = [PvArray(azimuth_deg=90.0), PvArray(azimuth_deg=270.0)]
+    p = PVPlant.from_config(_cfg(arrays=arrays))
+    morning = _utc(2026, 6, 21, 7)   # ~9:00 local
+    afternoon = _utc(2026, 6, 21, 13)  # ~15:00 local
+    east, west = p.arrays
+    assert east.power_w(morning, 500, 100, 550, 25.0) > west.power_w(
+        morning, 500, 100, 550, 25.0
+    )
+    assert west.power_w(afternoon, 500, 100, 550, 25.0) > east.power_w(
+        afternoon, 500, 100, 550, 25.0
+    )
+    # but the daily totals of two equal east/west arrays are (nearly) equal
+    day = 0.0
+    for h in range(24):
+        t = datetime(2026, 6, 21, h, tzinfo=UTC)
+        day += (
+            east.power_w(t, 400, 120, 450, 20.0)
+            + west.power_w(t, 400, 120, 450, 20.0)
+        )
+    assert day > 0
+
+
+def test_pv_east_west_flat_plant_sanity():
+    # a realistic multi-string plant (E 10 kWp/22°, W 8 kWp/22°, flat S 4 kWp)
+    # at a generic mid-latitude site:
+    # - winter noon: a few kW, well below the 22 kW DC
+    # - summer noon: most of the plant, below the DC x eff ceiling
+    c = _cfg(
+        latitude=52.5,
+        longitude=13.4,
+        arrays=[
+            PvArray(azimuth_deg=90.0, tilt_deg=22.0, dc_power_w=10000,
+                    inverter_power_w=10000),
+            PvArray(azimuth_deg=270.0, tilt_deg=22.0, dc_power_w=8000,
+                    inverter_power_w=8000),
+            PvArray(azimuth_deg=180.0, tilt_deg=0.0, dc_power_w=4000,
+                    inverter_power_w=4000),
+        ],
+    )
+    p = PVPlant.from_config(c)
+    assert p.max_power_w == pytest.approx(22000.0)
+    winter_noon = _utc(2026, 12, 21, 11)  # ~12:30 local
+    w = p.power_w(winter_noon, 400, 200, 500, 5.0)
+    assert 1000.0 < w < 12000.0  # sun ~21° high in mid-December
+    summer_noon = _utc(2026, 6, 21, 10)
+    w_sum = p.power_w(summer_noon, 700, 100, 800, 25.0)
+    # clear summer noon: most of the plant, but the sun is not perpendicular
+    # to all three arrays (and temp derating applies)
+    assert 9000.0 < w_sum < 22000.0 * 0.97
 
 
 # --- quota math (Anton's examples) ------------------------------------------

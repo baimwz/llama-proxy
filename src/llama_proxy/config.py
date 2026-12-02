@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -99,22 +99,38 @@ class TokenizerConfig:
 
 
 @dataclass
+class PvArray:
+    """One PV array (a string of panels with its own inverter).
+
+    Azimuth is clockwise from North (0=N, 90=E, 180=S, 270=W);
+    tilt is the angle above horizontal (0 = flat, 90 = vertical).
+    """
+
+    azimuth_deg: float = 180.0  # 180 = due South
+    tilt_deg: float = 35.0
+    dc_power_w: float = 800.0  # installed DC power (Wp)
+    inverter_power_w: float = 800.0  # AC clipping point of this array's inverter
+
+
+@dataclass
 class PvConfig:
     """Strom & PV: forecast plant, battery, prices, SoC source.
 
     ``enabled = false`` (default) keeps the feature off — the coordinates
     and battery values below are placeholders that belong in the local
     config.toml (they are machine-specific, like the LAN prefix).
+
+    The plant is a list of arrays (``[[pv.arrays]]``): each array has its
+    own orientation, tilt, DC size and inverter rating; their output is
+    summed. Shared array properties (efficiency, temperature coefficient,
+    shading, albedo) sit on this table.
     """
 
     enabled: bool = False
     # -- plant / location ----------------------------------------------------
     latitude: float = 52.52
     longitude: float = 13.40
-    azimuth_deg: float = 180.0  # 180 = due South
-    tilt_deg: float = 35.0
-    dc_power_w: float = 800.0  # installed DC power (Wp)
-    inverter_power_w: float = 800.0
+    arrays: list[PvArray] = field(default_factory=lambda: [PvArray()])
     inverter_eff: float = 0.97
     temp_coeff_pct_per_k: float = -0.4  # module temperature coefficient
     shading: float = 1.0  # static shading factor (0..1)
@@ -199,6 +215,21 @@ class Config:
                 raise ConfigError(f"unknown config section: [{section}]")
             if not isinstance(value, dict):
                 raise ConfigError(f"section [{section}] must be a table")
+            if section == "pv":
+                for legacy in (
+                    "azimuth_deg",
+                    "tilt_deg",
+                    "dc_power_w",
+                    "inverter_power_w",
+                ):
+                    if legacy in value:
+                        raise ConfigError(
+                            f"pv.{legacy} was moved into [[pv.arrays]] tables — "
+                            f"one table per array (orientation, tilt, power)"
+                        )
+                if "arrays" in value:
+                    target.arrays = _pv_arrays_from(value["arrays"])
+                    value = {k: v for k, v in value.items() if k != "arrays"}
             for key, val in value.items():
                 if not hasattr(target, key):
                     raise ConfigError(f"unknown key [{section}] {key}")
@@ -245,14 +276,19 @@ class Config:
                 raise ConfigError("pv.latitude must be -90..90")
             if not -180 <= self.pv.longitude <= 180:
                 raise ConfigError("pv.longitude must be -180..180")
-            if not 0 <= self.pv.tilt_deg <= 90:
-                raise ConfigError("pv.tilt_deg must be 0..90")
-            if self.pv.dc_power_w <= 0 or self.pv.inverter_power_w <= 0:
-                raise ConfigError("pv.dc_power_w / pv.inverter_power_w must be > 0")
             if not 0 < self.pv.inverter_eff <= 1:
                 raise ConfigError("pv.inverter_eff must be 0..1")
             if not 0 <= self.pv.battery_kwh:
                 raise ConfigError("pv.battery_kwh must be >= 0")
+            if not self.pv.arrays:
+                raise ConfigError("pv.arrays must contain at least one array")
+            for i, a in enumerate(self.pv.arrays):
+                if not 0 <= a.tilt_deg <= 90:
+                    raise ConfigError(f"pv.arrays[{i}].tilt_deg must be 0..90")
+                if a.dc_power_w <= 0 or a.inverter_power_w <= 0:
+                    raise ConfigError(
+                        f"pv.arrays[{i}].dc_power_w / inverter_power_w must be > 0"
+                    )
             if not 0 <= self.pv.soc_target_pct <= 100:
                 raise ConfigError("pv.soc_target_pct must be 0..100")
             if self.pv.household_kwh_day < 0:
@@ -265,3 +301,20 @@ class Config:
                 raise ConfigError("pv prices must be >= 0")
             if not 0 <= self.pv.soc_fallback_pct <= 100:
                 raise ConfigError("pv.soc_fallback_pct must be 0..100")
+
+
+def _pv_arrays_from(raw_arrays: object) -> list[PvArray]:
+    """Build the [[pv.arrays]] list from the TOML table-array."""
+    if not isinstance(raw_arrays, list) or not raw_arrays:
+        raise ConfigError("pv.arrays must be a non-empty list of tables")
+    out: list[PvArray] = []
+    for i, entry in enumerate(raw_arrays):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"pv.arrays[{i}] must be a table")
+        kw: dict[str, object] = {}
+        for key, val in entry.items():
+            if not hasattr(PvArray, key):
+                raise ConfigError(f"unknown key [pv.arrays] {key}")
+            kw[key] = val
+        out.append(PvArray(**kw))
+    return out

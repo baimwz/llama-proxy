@@ -86,13 +86,10 @@ url = "https://huggingface.co/Qwen/Qwen3-27B/resolve/main/tokenizer.json"
 # Stromkosten-Kontingent (Fenster 05:00→05:00). disabled by default —
 # fill in YOUR values below and set enabled = true.
 enabled = false
-# -- Anlage / Standort (Wirkwerte eintragen) --
+# -- Standort (Wirkwerte eintragen) --
 latitude = 52.52          # placeholder: deine latitude
 longitude = 13.40         # placeholder: deine longitude
-azimuth_deg = 180         # Panel-Azimut, 180 = Süden
-tilt_deg = 35             # Neigung der Module (0 = flach)
-dc_power_w = 800          # installierte DC-Leistung (Wp)
-inverter_power_w = 800    # Wechselrichter-Ausgangsleistung (W)
+# -- Module / Verschattung (für alle Arrays) --
 inverter_eff = 0.97
 temp_coeff_pct_per_k = -0.4   # Temperaturkoeffizient der Module
 shading = 1.0             # statisches Verschattungs-Faktor (0..1)
@@ -119,3 +116,13 @@ ha_token = ""             # SECRET: nur in config.toml, nie im Repo
 ha_entity = ""
 ha_json_path = "state"
 soc_fallback_pct = 50.0   # SoC, wenn HA nicht erreichbar ist
+# -- Arrays: EINE [[pv.arrays]]-Tabelle pro Array/String (AM ENDE stehen!) --
+# TOML-Regel: alles NACH einer [[pv.arrays]]-Tabelle gehört zu dem Array.
+# Azimut: 0=N, 90=Ost, 180=Süd, 270=West · Neigung: 0=flach, 90=vertikal
+# inverter_power_w = AC-Klemmpunkt des Arrays (ohne Wechselrichter-Angabe:
+# dc_power_w verwenden)
+[[pv.arrays]]
+azimuth_deg = 180         # Platzhalter: Süden
+tilt_deg = 35             # Platzhalter: 35°
+dc_power_w = 800          # Platzhalter: installierte DC-Leistung (Wp)
+inverter_power_w = 800    # Platzhalter: Wechselrichter-Ausgang (W)

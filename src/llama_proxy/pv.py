@@ -95,20 +95,22 @@ def solar_position(dt_utc: datetime, lat_deg: float, lon_deg: float) -> tuple[fl
 # ---------------------------------------------------------------------------
 
 
-class PVPlant:
-    """A DC plant with an inverter, sized in Wp (STC).
+class PVArrayModel:
+    """One PV array: orientation + tilt + DC size + its inverter.
 
     All angles in degrees, irradiance in W/m², temperature in °C.
+    Shared properties (location, inverter efficiency, temperature
+    coefficient, shading, diffuse efficiency, albedo) come from the plant.
     """
 
     def __init__(
         self,
-        latitude: float = 52.52,
-        longitude: float = 13.40,
-        azimuth_deg: float = 180.0,  # 180 = due South
-        tilt_deg: float = 35.0,
-        dc_power_w: float = 800.0,
-        inverter_power_w: float = 800.0,
+        latitude: float,
+        longitude: float,
+        azimuth_deg: float,
+        tilt_deg: float,
+        dc_power_w: float,
+        inverter_power_w: float,
         inverter_eff: float = 0.97,
         temp_coeff_pct_per_k: float = -0.4,
         shading: float = 1.0,
@@ -126,22 +128,6 @@ class PVPlant:
         self.shading = shading
         self.diffuse_eff = diffuse_eff
         self.albedo = albedo
-
-    @classmethod
-    def from_config(cls, cfg: PvConfig) -> PVPlant:
-        return cls(
-            latitude=cfg.latitude,
-            longitude=cfg.longitude,
-            azimuth_deg=cfg.azimuth_deg,
-            tilt_deg=cfg.tilt_deg,
-            dc_power_w=cfg.dc_power_w,
-            inverter_power_w=cfg.inverter_power_w,
-            inverter_eff=cfg.inverter_eff,
-            temp_coeff_pct_per_k=cfg.temp_coeff_pct_per_k,
-            shading=cfg.shading,
-            diffuse_eff=cfg.diffuse_eff,
-            albedo=cfg.albedo,
-        )
 
     def poa_w_m2(
         self, dt_utc: datetime, dni: float, dhi: float, ghi: float
@@ -185,6 +171,83 @@ class PVPlant:
         )
         dc_w = self.dc_power_w * (poa / 1000.0) * temp_factor
         return min(dc_w * self.inverter_eff, self.inverter_power_w)
+
+
+class PVPlant:
+    """A PV system: one or more arrays sharing location and weather.
+
+    The system's AC output is the sum over its arrays (each array clips at
+    its own inverter rating); ``max_power_w`` is the sum of the ratings.
+    """
+
+    def __init__(
+        self,
+        latitude: float,
+        longitude: float,
+        arrays: list[PVArrayModel],
+        inverter_eff: float = 0.97,
+        temp_coeff_pct_per_k: float = -0.4,
+        shading: float = 1.0,
+        diffuse_eff: float = 1.0,
+        albedo: float = 0.2,
+    ) -> None:
+        if not arrays:
+            raise ValueError("PVPlant needs at least one array")
+        self.latitude = latitude
+        self.longitude = longitude
+        self.inverter_eff = inverter_eff
+        self.temp_coeff_pct_per_k = temp_coeff_pct_per_k
+        self.shading = shading
+        self.diffuse_eff = diffuse_eff
+        self.albedo = albedo
+        self.arrays = [
+            PVArrayModel(
+                latitude,
+                longitude,
+                a.azimuth_deg,
+                a.tilt_deg,
+                a.dc_power_w,
+                a.inverter_power_w,
+                inverter_eff,
+                temp_coeff_pct_per_k,
+                shading,
+                diffuse_eff,
+                albedo,
+            )
+            for a in arrays
+        ]
+
+    @classmethod
+    def from_config(cls, cfg: PvConfig) -> PVPlant:
+        # PvArray and PVArrayModel share the attribute names
+        return cls(
+            cfg.latitude,
+            cfg.longitude,
+            list(cfg.arrays),
+            inverter_eff=cfg.inverter_eff,
+            temp_coeff_pct_per_k=cfg.temp_coeff_pct_per_k,
+            shading=cfg.shading,
+            diffuse_eff=cfg.diffuse_eff,
+            albedo=cfg.albedo,
+        )
+
+    @property
+    def max_power_w(self) -> float:
+        """Sum of the array inverter ratings (the system's clipping point)."""
+        return sum(a.inverter_power_w for a in self.arrays)
+
+    def power_w(
+        self,
+        dt_utc: datetime,
+        dni: float,
+        dhi: float,
+        ghi: float,
+        t_amb: float,
+    ) -> float:
+        """Total AC output (watts) of all arrays for one instant."""
+        return sum(
+            a.power_w(dt_utc, dni, dhi, ghi, t_amb) for a in self.arrays
+        )
 
 
 # ---------------------------------------------------------------------------

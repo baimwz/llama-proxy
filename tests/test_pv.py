@@ -323,6 +323,51 @@ async def test_quota_service_fallback_soc(tmp_path):
     assert q["soc_pct"] == pytest.approx(50.0)
 
 
+class _QuotaLoopStop(Exception):
+    """sentinel: stop the quota loop's while-True"""
+
+
+async def test_quota_loop_refreshes_before_first_quota(tmp_path, monkeypatch):
+    # live-verified startup race: the refresh loop is a parallel task, so the
+    # first quota decision must run a fresh refresh itself — otherwise an
+    # empty series pins the quota at 0 for the whole window (restart, boot).
+    cfg = _cfg(soc_fallback_pct=70.0)
+    ws = window_start_for(now_local())  # the window actually being set
+    series: dict[str, float] = {}
+    for day in range(3):
+        d = (ws + timedelta(days=day)).date()
+        for h in range(6, 18):
+            series[f"{d.isoformat()}T{h:02d}:00"] = 1000.0
+    pv = _seeded_pv_service(cfg, {})  # empty, like a first boot
+    calls: list[str] = []
+
+    async def fake_refresh() -> None:
+        calls.append("refresh")
+        pv.series = dict(series)
+        pv.ok = True
+
+    pv.refresh = fake_refresh
+    ledger = CostLedger(cfg, tmp_path / "data")
+    qs = QuotaService(cfg, pv, SoCSource(cfg), ledger)
+    real_set = qs.set_current_quota
+
+    async def spy_set(now=None, force=False, reason="") -> dict | None:
+        calls.append(f"set:{reason}")
+        return await real_set(now=now, force=force, reason=reason)
+
+    qs.set_current_quota = spy_set
+
+    async def fake_sleep(_s: float) -> None:
+        raise _QuotaLoopStop  # only the while-loop's sleep should raise
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    with pytest.raises(_QuotaLoopStop):
+        await qs.quota_loop()
+    assert calls[0] == "refresh" and calls[1] == "set:startup"
+    q = ledger.get_quota(window_key_for(now_local()))
+    assert q is not None and q["quota_wh"] > 0
+
+
 # --- SoC source (Home Assistant) ---------------------------------------------------
 
 

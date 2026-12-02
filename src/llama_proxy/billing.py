@@ -370,6 +370,11 @@ class QuotaService:
     async def quota_loop(self) -> None:
         """Set the quota on startup (catch-up), then at every 05:00."""
         try:
+            # fresh forecast BEFORE the first quota decision: the refresh
+            # loop is a parallel task and the series may still be empty
+            # (restart, first start) — otherwise the startup quota would
+            # be computed from an empty series and stay 0 for the window.
+            await self.pv.refresh()
             await self.set_current_quota(reason="startup")
         except Exception:  # noqa: BLE001 - the loop must survive
             log.exception("initial quota set failed")

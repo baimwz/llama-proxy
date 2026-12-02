@@ -9,7 +9,7 @@ from aiohttp import web
 
 from . import __version__
 from .auth import Auth
-from .billing import CostLedger, QuotaService
+from .billing import CostLedger, PaymentBook, QuotaService
 from .config import Config
 from .conversation import ConversationTracker
 from .keys import KeyStore
@@ -65,6 +65,8 @@ def create_app(cfg: Config) -> web.Application:
         app["pv"] = PVService(cfg.pv, cfg.usage.data_dir)
         app["soc"] = SoCSource(cfg.pv)
         app["quota"] = QuotaService(cfg.pv, app["pv"], app["soc"], ledger)
+        # manual payment book (admin bookkeeping; atomic + flushed at once)
+        app["payments"] = PaymentBook(cfg.usage.data_dir)
         # re-wire the energy hook: the ledger must see every recorded Wh
         # (jobs + attributed idle time) before the usage tracker is used
         app["usage"]._on_energy = ledger.record

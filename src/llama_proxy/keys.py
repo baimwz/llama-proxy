@@ -101,9 +101,11 @@ class KeyStore:
             "updated_at": now_local().isoformat(timespec="seconds"),
             "users": {h: asdict(u) for h, u in self._by_hash.items()},
         }
-        tmp = self._path.with_suffix(".json.tmp")
+        tmp = self._path.with_name(self._path.name + ".tmp")
         with tmp.open("w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, self._path)
         st = self._path.stat()
         self._stat = (st.st_mtime, st.st_size)

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import aiohttp.web_request
 import httpx
@@ -15,9 +15,11 @@ from conftest import chat_payload
 
 from llama_proxy.billing import (
     CostLedger,
+    PaymentBook,
     QuotaService,
     allocate_quota,
     compute_quota,
+    surplus_days,
     window_key_for,
     window_start_for,
 )
@@ -339,6 +341,107 @@ def test_ledger_record_ignores_zero(tmp_path):
     led.record("anton", 0.0)
     led.record("anton", -5.0)
     assert led.window_used(window_key_for(now_local())) == {}
+
+
+# --- surplus plan (3 days, per user) --------------------------------------------
+
+
+def test_surplus_days_small_first_and_remaining():
+    exp = {"anton": 100.0, "leo": 300.0}
+    days = surplus_days(
+        quota_wh=400.0,
+        used_wh=150.0,
+        expected=exp,
+        days=3,
+        start_date=date(2026, 12, 2),
+    )
+    assert len(days) == 3
+    d0 = days[0]
+    assert d0["date"] == "2026-12-02"
+    assert d0["remaining_wh"] == pytest.approx(250.0)  # 400 - 150 used
+    # small first: anton min(100, 250) = 100, leo gets the rest 150
+    assert d0["per_user"]["anton"] == pytest.approx(100.0)
+    assert d0["per_user"]["leo"] == pytest.approx(150.0)
+    d1 = days[1]
+    assert d1["date"] == "2026-12-03"
+    assert d1["remaining_wh"] == pytest.approx(400.0)  # full quota again
+    assert d1["per_user"]["anton"] == pytest.approx(100.0)
+    assert d1["per_user"]["leo"] == pytest.approx(300.0)
+
+
+def test_surplus_days_zero_quota():
+    days = surplus_days(0.0, 50.0, {"a": 10.0}, 2, date(2026, 12, 2))
+    assert days[0]["remaining_wh"] == 0.0
+    assert days[0]["per_user"]["a"] == 0.0
+
+
+def test_surplus_days_no_data_empty_split():
+    days = surplus_days(400.0, 0.0, {}, 3, date(2026, 12, 2))
+    assert days[0]["per_user"] == {}
+
+
+# --- settled archive (retention-proof bookkeeping) ------------------------------
+
+
+def test_settle_archive_keeps_costs_after_prune(tmp_path):
+    led = CostLedger(_cfg(), tmp_path / "data")
+    old_start = datetime(2026, 11, 1, 5, 0, tzinfo=TZ)  # window 2026-11-01
+    led.set_quota("2026-11-01", {"quota_wh": 500.0})
+    led.record("anton", 200.0, ts=_ts(old_start + timedelta(hours=1)))
+    led.record("leo", 1000.0, ts=_ts(old_start + timedelta(hours=2)))
+    # a fresh event (December) triggers _prune -> the old window settles
+    led.record("anton", 100.0, ts=_ts(datetime(2026, 12, 2, 12, 0, tzinfo=TZ)))
+    assert "2026-11-01" not in led._windows
+    assert "2026-11-01" in led._settled
+    row = led._settled["2026-11-01"]
+    # small first: anton 200 all cheap, leo 300 cheap + 700 grid
+    assert row["anton"]["wh"] == pytest.approx(200.0)
+    assert row["anton"]["cheap_wh"] == pytest.approx(200.0)
+    assert row["leo"]["cheap_wh"] == pytest.approx(300.0)
+    assert row["anton"]["cost_eur"] == pytest.approx(0.2 * 0.07, abs=1e-4)
+    assert row["leo"]["cost_eur"] == pytest.approx(
+        0.3 * 0.07 + 0.7 * 0.35, abs=1e-4
+    )
+    # month/total costs include the settled window (no live events left)
+    assert led.month_costs("2026-11")["anton"] == pytest.approx(0.014, abs=1e-4)
+    assert led.month_costs("2026-11")["leo"] == pytest.approx(0.266, abs=1e-4)
+    assert led.month_costs("2026-12")["anton"] == pytest.approx(0.1 * 0.35)
+    assert led.total_costs()["leo"] == pytest.approx(0.266, abs=1e-4)
+    # the 30-day chart also sees settled days (Nov 1 is ~31 days ago -> 45)
+    rows = led.daily_energy(45)
+    assert any(r["date"] == "2026-11-01" for r in rows)
+
+
+def test_settle_archive_roundtrip(tmp_path):
+    data = tmp_path / "data"
+    led = CostLedger(_cfg(), data)
+    old_start = datetime(2026, 11, 1, 5, 0, tzinfo=TZ)
+    led.set_quota("2026-11-01", {"quota_wh": 100.0})
+    led.record("anton", 200.0, ts=_ts(old_start + timedelta(hours=1)))
+    led.record("anton", 1.0, ts=_ts(datetime(2026, 12, 2, 12, 0, tzinfo=TZ)))
+    led.flush()
+    led2 = CostLedger(_cfg(), data)
+    assert "2026-11-01" in led2._settled
+    assert led2.total_costs() == pytest.approx(led.total_costs())
+
+
+def test_payment_book_roundtrip(tmp_path):
+    data = tmp_path / "data"
+    book = PaymentBook(data)
+    p = book.add("anton", 12.34, "2026-12-02", "test")
+    p2 = book.add("anton", 1.0, "2026-11-15")
+    tot = book.totals()
+    assert tot["anton"]["total_eur"] == pytest.approx(13.34)
+    assert tot["anton"]["month_eur"] == pytest.approx(12.34)
+    # newest first (date, then created_at)
+    assert book.list()[0]["id"] == p["id"]
+    # persistence + remove
+    book2 = PaymentBook(data)
+    assert len(book2.list()) == 2
+    assert book2.remove(p2["id"]) is True
+    assert book2.remove("p_does_not_exist") is False
+    book3 = PaymentBook(data)
+    assert [x["id"] for x in book3.list()] == [p["id"]]
 
 
 # --- quota service ----------------------------------------------------------------
@@ -717,6 +820,96 @@ async def test_pv_refresh_master_only(pv_app):
     assert body["soc"]["ok"] is True
 
 
+async def test_pv_status_surplus_and_monthly(pv_app, lan_remote):
+    _, client = pv_app
+    resp = await client.get("/pv/status")
+    assert resp.status == 200
+    body = await resp.json()
+    # 3-day surplus plan (Anton 02.12.)
+    assert len(body["surplus"]) == 3
+    for day in body["surplus"]:
+        # privacy: a non-master only ever sees their own share
+        assert set(day["per_user"].keys()) <= {"anton"}
+    # monthly costs (Anton: "immer für den Monat aufsummiert")
+    assert body["monthly"]["month"] == now_local().strftime("%Y-%m")
+    assert body["monthly"]["me_eur"] == pytest.approx(0.0)
+    # no bookkeeping leak to non-master
+    assert "bookkeeping" not in body
+
+
+async def test_payment_add_and_bookkeeping(pv_app):
+    _, client = pv_app
+    headers = {"Authorization": f"Bearer {MASTER}"}
+    # validation
+    r = await client.post(
+        "/admin/payments",
+        headers=headers,
+        json={"user": "anton", "amount_eur": -5},
+    )
+    assert r.status == 400
+    r = await client.post(
+        "/admin/payments",
+        headers=headers,
+        json={"user": "anton", "amount_eur": 5, "date": "02.12.2026"},
+    )
+    assert r.status == 400
+    # no key -> 403
+    r = await client.post(
+        "/admin/payments", json={"user": "anton", "amount_eur": 5}
+    )
+    assert r.status == 403
+    # happy path (date defaults to today)
+    r = await client.post(
+        "/admin/payments",
+        headers=headers,
+        json={"user": "anton", "amount_eur": 5.5, "note": "Überweisung"},
+    )
+    assert r.status == 200
+    body = await r.json()
+    pid = body["payment"]["id"]
+    assert body["payment"]["amount_eur"] == pytest.approx(5.5)
+    # shows up in the master bookkeeping
+    r = await client.get("/pv/status", headers=headers)
+    b2 = await r.json()
+    bk = b2["bookkeeping"]
+    assert bk["users"]["anton"]["paid_month_eur"] == pytest.approx(5.5)
+    assert bk["users"]["anton"]["open_eur"] == pytest.approx(-5.5)
+    assert bk["payments"][0]["id"] == pid
+    # delete (correction)
+    r = await client.delete(f"/admin/payments/{pid}", headers=headers)
+    assert r.status == 200
+    r = await client.delete(f"/admin/payments/{pid}", headers=headers)
+    assert r.status == 404
+    r = await client.get("/pv/status", headers=headers)
+    b3 = await r.json()
+    assert b3["bookkeeping"]["users"]["anton"]["paid_month_eur"] == pytest.approx(0.0)
+    assert b3["bookkeeping"]["users"]["anton"]["open_eur"] == pytest.approx(0.0)
+
+
+async def test_pv_energy_personal_and_master(pv_app, lan_remote):
+    app, client = pv_app
+    now = now_local()
+    app["ledger"].record("anton", 500.0)
+    app["ledger"].set_quota(window_key_for(now), {"quota_wh": 300.0})
+    # personal (LAN fallback anton): own split, small first
+    r = await client.get("/pv/energy?days=30")
+    assert r.status == 200
+    body = await r.json()
+    assert body["scope"] == "anton"
+    assert body["rows"]
+    last = body["rows"][-1]
+    assert last["solar_wh"] == pytest.approx(300.0)
+    assert last["grid_wh"] == pytest.approx(200.0)
+    # master: the all-user sum
+    r2 = await client.get(
+        "/pv/energy?days=30", headers={"Authorization": f"Bearer {MASTER}"}
+    )
+    b2 = await r2.json()
+    assert b2["scope"] == "all"
+    assert b2["rows"][-1]["solar_wh"] == pytest.approx(300.0)
+    assert b2["rows"][-1]["grid_wh"] == pytest.approx(200.0)
+
+
 async def test_pv_disabled_503(app_env, lan_remote):
     _, client = app_env  # [pv] disabled by default
     resp = await client.get("/pv/status")
@@ -754,8 +947,16 @@ async def test_pv_cards_in_html(app_env):
     for html in (PERSONAL_HTML, ADMIN_HTML):
         assert 'id="pv-card"' in html
         assert 'id="pv-rows"' in html
+        # simplified card: 3-day surplus table + monthly cost (Anton 02.12.)
+        assert 'id="pv-surf"' in html
         assert "renderPv" in html
-    assert 'id="pv-users-tbody"' in ADMIN_HTML
-    assert 'id="pv-users-tbody"' not in PERSONAL_HTML
+        # 30-day Solar/Netz chart on both pages (Anton 02.12.)
+        assert 'id="energy-chart"' in html
+        assert "renderEnergy" in html
     assert 'id="pv-refresh-btn"' in ADMIN_HTML
     assert 'id="pv-refresh-btn"' not in PERSONAL_HTML
+    # bookkeeping (payments) is admin-only
+    assert 'id="book-card"' in ADMIN_HTML
+    assert 'id="book-card"' not in PERSONAL_HTML
+    # new column "Stromkosten (Monat)" in the admin user table
+    assert "Stromkosten (Monat)" in ADMIN_HTML

@@ -24,13 +24,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
+import secrets
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .config import PvConfig
 from .pv import PVService, SoCSource
+from .store import atomic_write_json
 from .timeutil import TZ, now_local
 
 log = logging.getLogger("llama_proxy.billing")
@@ -86,6 +87,53 @@ def compute_quota(soc_pct: float, pv_wh: float, cfg: PvConfig) -> dict:
     }
 
 
+def surplus_days(
+    quota_wh: float,
+    used_wh: float,
+    expected: dict[str, float],
+    days: int,
+    start_date: date,
+) -> list[dict]:
+    """Expected available (PV-priced) Wh per user and day — the display plan.
+
+    ``quota_wh`` is the daily quota (Wh/day) of the current window,
+    ``used_wh`` the total already consumed in that window, ``expected``
+    the users' expected daily consumption (Wh/day, e.g. the 7-day
+    average). Today gets the REMAINING quota of the window, later days
+    the full daily quota (it is re-decided at every 05:00 — these are
+    expectations, not promises).
+
+    The quota is split over the users exactly like the real settlement
+    (small consumers first); a user with no consumption data shows 0
+    (their expectation is 0). When nobody has data yet the quota is
+    split equally.
+    """
+    users = sorted(expected)
+    any_data = any(v > 0 for v in expected.values())
+    out: list[dict] = []
+    for off in range(max(1, days)):
+        d = start_date + timedelta(days=off)
+        remaining = max(0.0, quota_wh - used_wh) if off == 0 else max(0.0, quota_wh)
+        per: dict[str, float] = {}
+        if users and any_data:
+            rem = remaining
+            for u in sorted(users, key=lambda u: (expected[u], u)):
+                give = min(expected[u], rem)
+                per[u] = give
+                rem -= give
+        elif users:
+            share = remaining / len(users)
+            per = {u: share for u in users}
+        out.append(
+            {
+                "date": d.isoformat(),
+                "remaining_wh": round(remaining, 1),
+                "per_user": {u: round(v, 1) for u, v in per.items()},
+            }
+        )
+    return out
+
+
 def allocate_quota(used_wh: dict[str, float], quota_wh: float) -> dict[str, float]:
     """Split the daily quota over consumers — small ones first.
 
@@ -117,18 +165,23 @@ class CostLedger:
     """Timestamped per-user energy events (Wh) + per-window quota state.
 
     Persisted to ``data/costs.json`` (atomic write, same pattern as
-    usage/maintenance). Events older than 14 days and windows older than
-    8 are pruned.
+    usage/maintenance). Events older than 30 days are pruned — but BEFORE
+    that their window is "settled" (per-user Wh + cost) into a permanent
+    archive (``settled``), so monthly and all-time bookkeeping (open
+    balance) survive the pruning. The 30-day retention also covers the
+    30-day Solar/Netz chart.
     """
 
-    EVENT_RETENTION_S = 14 * 86400
-    WINDOW_RETENTION = 8
+    EVENT_RETENTION_S = 30 * 86400
+    WINDOW_RETENTION = 35  # safety cap for unsettled windows
 
     def __init__(self, cfg: PvConfig, data_dir: str | Path) -> None:
         self.cfg = cfg
         self._path = Path(data_dir) / "costs.json"
         self._events: list[dict] = []  # {"u": user, "ts": int, "wh": float}
         self._windows: dict[str, dict] = {}
+        # settled archive: window key -> {user: {"wh", "cheap_wh", "cost_eur"}}
+        self._settled: dict[str, dict] = {}
         self._dirty = False
         self._last_flush = time.time()
         self._load()
@@ -153,19 +206,36 @@ class CostLedger:
                     for key, w in loaded.get("windows", {}).items():
                         if isinstance(key, str) and isinstance(w, dict):
                             self._windows[key] = w
+                    for key, row in loaded.get("settled", {}).items():
+                        if isinstance(key, str) and isinstance(row, dict):
+                            clean = {}
+                            for u, vals in row.items():
+                                if (
+                                    isinstance(u, str)
+                                    and isinstance(vals, dict)
+                                    and isinstance(vals.get("cost_eur"), (int, float))
+                                ):
+                                    clean[u] = {
+                                        "wh": float(vals.get("wh", 0.0)),
+                                        "cheap_wh": float(vals.get("cheap_wh", 0.0)),
+                                        "cost_eur": float(vals["cost_eur"]),
+                                    }
+                            if clean:
+                                self._settled[key] = clean
         except (OSError, json.JSONDecodeError) as exc:
             log.warning("could not load cost ledger: %s", exc)
 
     def flush(self) -> None:
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".json.tmp")
-            with tmp.open("w", encoding="utf-8") as fh:
-                json.dump(
-                    {"version": 1, "events": self._events, "windows": self._windows},
-                    fh,
-                )
-            os.replace(tmp, self._path)
+            atomic_write_json(
+                self._path,
+                {
+                    "version": 1,
+                    "events": self._events,
+                    "windows": self._windows,
+                    "settled": self._settled,
+                },
+            )
             self._dirty = False
             self._last_flush = time.time()
         except OSError as exc:
@@ -193,12 +263,56 @@ class CostLedger:
 
     def _prune(self, now_ts: float) -> None:
         cutoff = now_ts - self.EVENT_RETENTION_S
+        # settle every window that has left the retention (archive its
+        # per-user values, then drop events + quota state)
+        for key in sorted(self._windows.keys()):
+            try:
+                ws = _window_start_dt(key)
+            except ValueError:
+                self._windows.pop(key, None)
+                continue
+            if now_ts - ws.timestamp() >= self.EVENT_RETENTION_S:
+                self._settle_window(key)
+        # events older than the retention (their windows are settled above)
         self._events = [e for e in self._events if e["ts"] >= cutoff]
-        # keep only the newest WINDOW_RETENTION windows
+        # safety cap: never keep more than WINDOW_RETENTION unsettled windows
         if len(self._windows) > self.WINDOW_RETENTION:
             keys = sorted(self._windows.keys())
             for k in keys[: len(self._windows) - self.WINDOW_RETENTION]:
-                del self._windows[k]
+                self._settle_window(k)
+
+    def _settle_window(self, key: str) -> None:
+        """Archive one finished window permanently and drop it.
+
+        The per-user values (Wh, quota-covered Wh, cost) are kept forever
+        in ``_settled`` — that is the open-balance baseline, so month and
+        all-time totals survive the event pruning. Idempotent: an already
+        settled window only gets its events/state removed.
+        """
+        if key not in self._settled:
+            used = self.window_used(key)
+            alloc = self.settle(key)
+            row: dict[str, dict] = {}
+            for u, wh in used.items():
+                cheap = alloc.get(u, 0.0)
+                row[u] = {
+                    "wh": round(wh, 1),
+                    "cheap_wh": round(cheap, 1),
+                    "cost_eur": round(self._user_cost(wh, cheap), 4),
+                }
+            if row:
+                self._settled[key] = row
+        try:
+            ws = _window_start_dt(key)
+            we = ws + timedelta(days=1)
+            self._events = [
+                e for e in self._events
+                if not (ws <= datetime.fromtimestamp(e["ts"], TZ) < we)
+            ]
+        except ValueError:
+            pass
+        self._windows.pop(key, None)
+        self._dirty = True
 
     def window_used(self, key: str) -> dict[str, float]:
         """Per-user Wh sum for one window (key = local date of 05:00)."""
@@ -243,6 +357,121 @@ class CostLedger:
             self._dirty = True
         return alloc
 
+    def _user_cost(self, used_wh: float, cheap_wh: float) -> float:
+        """Cost (EUR) of one user's window: quota share at PV price,
+        the rest at the grid price."""
+        cheap_wh = min(max(0.0, cheap_wh), used_wh)
+        return (
+            cheap_wh / 1000.0 * self.cfg.price_pv_eur_kwh
+            + max(0.0, used_wh - cheap_wh) / 1000.0 * self.cfg.price_grid_eur_kwh
+        )
+
+    # -- costs over calendar months / all time ---------------------------------
+
+    def _all_window_keys(self) -> list[str]:
+        """Every window key with events, quota state OR settled values."""
+        keys = set(self._settled.keys()) | set(self._windows.keys())
+        for ev in self._events:
+            keys.add(window_key_for(datetime.fromtimestamp(ev["ts"], TZ)))
+        return sorted(keys)
+
+    def _costs_where(self, pred) -> dict[str, float]:
+        """Per-user cost (EUR) over all windows matching ``pred(key)``
+        (settled archive + live windows)."""
+        out: dict[str, float] = {}
+        for key in self._all_window_keys():
+            if not pred(key):
+                continue
+            row = self._settled.get(key)
+            if row is not None:
+                for u, vals in row.items():
+                    out[u] = out.get(u, 0.0) + vals["cost_eur"]
+            else:
+                used = self.window_used(key)
+                alloc = self.settle(key)
+                for u, wh in used.items():
+                    out[u] = out.get(u, 0.0) + self._user_cost(wh, alloc.get(u, 0.0))
+        return {u: round(v, 3) for u, v in sorted(out.items())}
+
+    def month_costs(self, month: str | None = None) -> dict[str, float]:
+        """Per-user cost (EUR) for one calendar month (``YYYY-MM``).
+
+        A 05:00→05:00 window belongs to the month of its 05:00 start —
+        the same clock the quota is decided on.
+        """
+        month = month or now_local().strftime("%Y-%m")
+        return self._costs_where(lambda k: k[:7] == month)
+
+    def total_costs(self) -> dict[str, float]:
+        """Per-user cost (EUR) over ALL recorded windows (the open balance
+        baseline)."""
+        return self._costs_where(lambda k: True)
+
+    # -- chart series ------------------------------------------------------------
+
+    def daily_energy(self, days: int, user: str | None = None) -> list[dict]:
+        """Solar/grid split per window day for the last ``days`` days.
+
+        Each 05:00→05:00 window is attributed to the date of its 05:00
+        start (the quota clock, not the calendar midnight). ``solar_wh``
+        is the quota-covered (PV-priced) share, ``grid_wh`` the rest.
+        ``user=None`` sums over all users (admin view). Works for the full
+        30-day span because pruned windows live on in the settled archive.
+        """
+        cutoff = (now_local() - timedelta(days=days)).date()
+        rows: list[dict] = []
+        for key in self._all_window_keys():
+            try:
+                d = date.fromisoformat(key)
+            except ValueError:
+                continue
+            if d < cutoff:
+                continue
+            row = self._settled.get(key)
+            if row is not None:
+                if user is not None:
+                    vals = row.get(user)
+                    if vals is None:
+                        continue
+                    solar, grid = vals["cheap_wh"], max(0.0, vals["wh"] - vals["cheap_wh"])
+                else:
+                    solar = sum(v["cheap_wh"] for v in row.values())
+                    grid = sum(max(0.0, v["wh"] - v["cheap_wh"]) for v in row.values())
+            else:
+                used = self.window_used(key)
+                alloc = self.settle(key)
+                if user is not None:
+                    u_wh = used.get(user, 0.0)
+                    a_wh = alloc.get(user, 0.0)
+                else:
+                    u_wh = sum(used.values())
+                    a_wh = sum(alloc.values())
+                if u_wh <= 0 and a_wh <= 0:
+                    continue
+                solar, grid = a_wh, max(0.0, u_wh - a_wh)
+            if solar <= 0 and grid <= 0:
+                continue
+            rows.append(
+                {
+                    "date": key,
+                    "solar_wh": round(solar, 1),
+                    "grid_wh": round(grid, 1),
+                }
+            )
+        return rows
+
+    # -- expectations ------------------------------------------------------------
+
+    def expected_daily_wh(self, days: int = 7) -> dict[str, float]:
+        """Per-user expected daily consumption (Wh): average over the last
+        ``days`` days of recorded energy events."""
+        cutoff = time.time() - days * 86400
+        sums: dict[str, float] = {}
+        for ev in self._events:
+            if ev["ts"] >= cutoff:
+                sums[ev["u"]] = sums.get(ev["u"], 0.0) + ev["wh"]
+        return {u: v / days for u, v in sorted(sums.items())}
+
     def status(self, user: str | None, now: datetime | None = None) -> dict:
         """Current-window picture for the web/JSON API."""
         now = now or now_local()
@@ -255,11 +484,7 @@ class CostLedger:
         grid_price = self.cfg.price_grid_eur_kwh
 
         def _cost(used_wh: float, cheap_wh: float) -> float:
-            cheap_wh = min(cheap_wh, used_wh)
-            return (
-                cheap_wh / 1000.0 * pv_price
-                + max(0.0, used_wh - cheap_wh) / 1000.0 * grid_price
-            )
+            return self._user_cost(used_wh, cheap_wh)
 
         me = {
             "user": user or "",
@@ -313,6 +538,106 @@ def _window_start_dt(key: str) -> datetime:
     """Local 05:00 of a window key (local date string) as aware datetime."""
     d = datetime.fromisoformat(key)
     return d.replace(hour=QUOTA_HOUR, tzinfo=TZ)
+
+
+# ---------------------------------------------------------------------------
+# Payment book (manual entries, admin bookkeeping)
+# ---------------------------------------------------------------------------
+
+
+class PaymentBook:
+    """Manually entered user payments (admin panel bookkeeping).
+
+    Persisted to ``data/payments.json`` with an atomic write, and flushed
+    IMMEDIATELY on every change (a payment is entered deliberately and
+    must survive a crash seconds later). Corrections happen by deleting
+    the entry (``remove``) — the book is append-mostly by design.
+    """
+
+    def __init__(self, data_dir: str | Path) -> None:
+        self._path = Path(data_dir) / "payments.json"
+        self._payments: list[dict] = []
+        self._dirty = False
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if self._path.is_file():
+                with self._path.open("r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    for p in loaded.get("payments", []):
+                        if (
+                            isinstance(p, dict)
+                            and isinstance(p.get("user"), str)
+                            and isinstance(p.get("amount_eur"), (int, float))
+                        ):
+                            self._payments.append(
+                                {
+                                    "id": str(p.get("id") or "p_unknown"),
+                                    "user": p["user"],
+                                    "amount_eur": float(p["amount_eur"]),
+                                    "date": str(p.get("date") or ""),
+                                    "note": str(p.get("note") or ""),
+                                    "created_at": str(p.get("created_at") or ""),
+                                }
+                            )
+        except (OSError, json.JSONDecodeError) as exc:
+            log.warning("could not load payment book: %s", exc)
+
+    def flush(self) -> None:
+        try:
+            atomic_write_json(
+                self._path, {"version": 1, "payments": self._payments}
+            )
+            self._dirty = False
+        except OSError as exc:
+            log.warning("payment book flush failed: %s", exc)
+
+    def add(self, user: str, amount_eur: float, date: str, note: str = "") -> dict:
+        """Record one payment and persist it immediately."""
+        p = {
+            "id": "p_" + secrets.token_hex(4),
+            "user": user,
+            "amount_eur": round(float(amount_eur), 2),
+            "date": date,
+            "note": note,
+            "created_at": now_local().isoformat(timespec="seconds"),
+        }
+        self._payments.append(p)
+        self._dirty = True
+        self.flush()
+        return p
+
+    def remove(self, payment_id: str) -> bool:
+        """Delete one payment by id (corrections). Returns True if found."""
+        before = len(self._payments)
+        self._payments = [p for p in self._payments if p["id"] != payment_id]
+        if len(self._payments) != before:
+            self._dirty = True
+            self.flush()
+            return True
+        return False
+
+    def list(self) -> list[dict]:
+        """All payments, newest first (date, then created_at)."""
+        return sorted(
+            self._payments,
+            key=lambda p: (p["date"], p["created_at"], p["id"]),
+            reverse=True,
+        )
+
+    def totals(self, month: str | None = None) -> dict[str, dict]:
+        """Per-user payment sums: ``month_eur`` (current ``YYYY-MM``) and
+        ``total_eur`` (all time)."""
+        month = month or now_local().strftime("%Y-%m")
+        out: dict[str, dict] = {}
+        for p in self._payments:
+            row = out.setdefault(p["user"], {"month_eur": 0.0, "total_eur": 0.0})
+            row["total_eur"] += p["amount_eur"]
+            if p["date"][:7] == month:
+                row["month_eur"] += p["amount_eur"]
+        return out
 
 
 # ---------------------------------------------------------------------------

@@ -160,6 +160,13 @@ async def usage_view(request: web.Request) -> web.Response:
     except ValueError:
         days = 7
     totals = request.app["usage"].totals(days=days)
+    # Stromkosten (Monat) column (Anton 02.12.): per-user cost of the
+    # current calendar month, independent of the selected period. Only
+    # available when the PV/quota feature is enabled (no ledger).
+    if request.app.get("ledger") is not None:
+        month_costs = request.app["ledger"].month_costs()
+        for name, t in totals.items():
+            t["cost_month_eur"] = month_costs.get(name, 0.0)
     return web.json_response(
         {
             "days": days,

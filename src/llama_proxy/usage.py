@@ -8,12 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 
+from .store import atomic_write_json
 from .timeutil import today_local
 
 log = logging.getLogger("llama_proxy.usage")
@@ -116,11 +116,7 @@ class UsageTracker:
 
     def flush(self) -> None:
         try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".json.tmp")
-            with tmp.open("w", encoding="utf-8") as fh:
-                json.dump(self._data, fh)
-            os.replace(tmp, self._path)
+            atomic_write_json(self._path, self._data)
             self._last_flush = time.time()
         except OSError as exc:
             log.warning("usage flush failed: %s", exc)

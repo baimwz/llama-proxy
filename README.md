@@ -88,6 +88,8 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
     baseline and the 05:00 charge target) × a safety factor, divided by 3
   - consumption inside a 05:00→05:00 window is billed at the (low) PV price
     while the quota lasts, at the grid price after – shown per user on the web
+  - per-user **monthly costs**, a **bookkeeping card** (costs / manual
+    payments / open balance) and a **30-day Solar-vs-grid chart**
   - **disabled by default** (`[pv] enabled = false`); no extra dependencies
 
 ## Endpoints
@@ -117,9 +119,12 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
 | DELETE | `/admin/keys/{name}`| **master key** – remove a user                   |
 | GET    | `/admin/usage`      | **master key** – per-user totals (`?days=N`)     |
 | POST   | `/admin/maintenance`| **master key** – enable/disable maintenance mode (`{"enabled": bool}`) |
-| GET    | `/pv/status`        | current 05:00→05:00 window, quota, SoC, 3-day forecast, own costs (all users: master only); identity required, 503 when `[pv]` is disabled |
+| GET    | `/pv/status`        | current 05:00→05:00 window, quota, SoC, 3-day surplus plan per user, monthly costs; bookkeeping (costs/payments/open balance): master only; identity required, 503 when `[pv]` is disabled |
 | GET    | `/pv/forecast`      | hourly PV Wh series, `?hours=N` (default 48, max 168); identity required |
+| GET    | `/pv/energy`        | Solar/grid split per day, `?days=N` (default 30, 7..90); own days, master: all users |
 | POST   | `/admin/pv/refresh` | **master key** – force-refresh weather + SoC and re-set the current window's quota |
+| POST   | `/admin/payments`   | **master key** – record a manual user payment (`user`, `amount_eur`, `date`, `note`) |
+| DELETE | `/admin/payments/{id}` | **master key** – remove a payment entry (corrections) |
 
 ## Web UI
 
@@ -128,8 +133,8 @@ endpoints above, refreshed every 15 s with a 1 s local tick for counters:
 
 | Page | Who | Shows |
 |---|---|---|
-| `/` (personal) | any valid key, or the configured LAN fallback | live status, wake/stop buttons, 12 h load graph, my usage (7/30/90 days), today's server-on time split, maintenance-mode note (read-only), PV & quota card (when `[pv]` is enabled) |
-| `/admin` | master key only | the same status + graph, all users (sums and per day), key list with limits, Wartungsmodus button, PV & quota card with a per-user cost table and a "Prognose neu laden" button |
+| `/` (personal) | any valid key, or the configured LAN fallback | live status, wake/stop buttons, 12 h load graph, my usage (7/30/90 days), today's server-on time split, maintenance-mode note (read-only), PV card (my monthly cost + my expected quota share for the next 3 days), 30-day Solar-vs-grid chart (when `[pv]` is enabled) |
+| `/admin` | master key only | the same status + graph, all users (sums + per day + monthly cost column), key list with limits, Wartungsmodus button, PV card (expected quota share per user for the next 3 days + "Prognose neu laden"), bookkeeping card (costs/payments/open balance + manual payment entry), 30-day chart over all users |
 
 **Identity (fail closed):** a valid key always wins. Without a key, requests
 whose source IP matches `proxy.lan_prefix` get the `lan_fallback_user`
@@ -499,24 +504,40 @@ bill-accurate metering.
   `quota/day = pool × safety_factor(0.7) / 3`
 - **Allocation** – when the quota is exhausted the remainder is split
   *small-consumer-first* (ascending energy use) so light users keep some
-  cheap energy and heavy users absorb the grid-price share.
+  cheap energy and heavy users absorb the grid-price share. The same
+  split is used for the **expected surplus** shown on the card: for each
+  of the next 3 days, how much of the daily quota each user can expect
+  (based on their recent average consumption; re-decided at every 05:00).
 - **SoC source** – Home Assistant REST (`ha_url` + `ha_token` + `ha_entity`,
   JSON path configurable), polled every 30 min; any failure falls back to
   `soc_fallback_pct` (the UI marks it "Fallback").
+- **Bookkeeping** – per-user costs are aggregated per calendar month
+  (the "Stromkosten (Monat)" column / card value). Payments are entered
+  manually by the master (user, amount, date, optional note); the open
+  balance is all costs minus all payments. Corrections = deleting the
+  payment entry.
 
-**Data files** (both git-ignored, in `usage.data_dir`):
+**Data files** (all git-ignored, in `usage.data_dir`, written atomically –
+temp file + fsync + rename, so updates/reboots never corrupt them):
 
 - `data/pv_series.json` – hourly PV Wh series (naive local wall-clock keys)
-- `data/costs.json` – per-user energy events (unix timestamps) + the last 8
-  windows' quota/billing, atomic writes
+- `data/costs.json` – per-user energy events (unix timestamps, 30-day
+  retention) + the current windows' quota/billing + a **settled archive**
+  (finished windows' per-user Wh/cost, kept forever → month and all-time
+  totals survive the retention pruning)
+- `data/payments.json` – the manual payment book (admin bookkeeping)
 
-**Web:** the PV & quota card (both pages) shows the current window,
-daily quota, your used/PV/grid split and cost, the battery SoC, a 3-day
-bar chart, and the price note; the admin card additionally lists every
-user's split and offers "Prognose neu laden" (master: forces a weather +
-SoC refresh and re-sets the current quota, e.g. after HA was down at the
-05:00 rollover). Without a key (or when `[pv]` is disabled) the card shows
-a hint instead of data.
+**Web:** the PV card (both pages) shows the monthly cost, the daily quota,
+and the expected available quota per user for the next 3 days (Anton:
+less information, only the essentials); the admin card additionally offers
+"Prognose neu laden" (master: forces a weather + SoC refresh and re-sets
+the current quota, e.g. after HA was down at the 05:00 rollover). The
+admin page adds a **bookkeeping card** (costs / payments / open balance
+per user + the payment form + last payments) and a "Stromkosten (Monat)"
+column in the user table. A **30-day bar chart** (personal: own days,
+admin: all users) shows each day's consumption split into Solar (PV-priced
+quota share, green) and grid (blue). Without a key (or when `[pv]` is
+disabled) the cards show a hint instead of data.
 
 ## Configuration reference
 

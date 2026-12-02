@@ -389,16 +389,16 @@ summary { cursor: pointer; color: var(--accent); font-weight: 600; }
                font-size: .82rem; }
 .dist-dot { display: inline-block; width: .6em; height: .6em; border-radius: 2px;
             margin-right: .35em; }
-/* Strom & PV card */
-.pv-days { display: flex; gap: .5rem; align-items: flex-end; height: 92px;
-           margin: .75rem 0 .25rem; }
-.pv-day { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column;
-          align-items: center; justify-content: flex-end; gap: .3rem; }
-.pv-bar { width: 70%; max-width: 56px; min-height: 3px;
-          background: linear-gradient(180deg, #ffd75e, #f5a623);
-          border-radius: 4px 4px 0 0; }
-.pv-lab { font-size: .72rem; color: var(--muted); }
-.pv-val { font-size: .75rem; }
+/* Energie-Chart (30 Tage, Solar/Netz) */
+.en-chart { display: flex; align-items: flex-end; gap: 2px; height: 130px;
+            border: 1px solid var(--line); border-radius: 6px; padding: 4px; }
+.en-day { flex: 1 1 0; min-width: 0; height: 100%; display: flex;
+          flex-direction: column; justify-content: flex-end; }
+.en-seg { width: 100%; }
+.en-seg.solar { background: #2e9e5b; }
+.en-seg.grid { background: #4a7dd8; border-radius: 2px 2px 0 0; }
+.en-legend { display: flex; gap: 1.1rem; flex-wrap: wrap; margin-top: .45rem;
+             font-size: .82rem; }
 """
 
 _STATUS_JS = """
@@ -598,28 +598,33 @@ function renderDist(t) {
     item("#b9c2cf", "Idle", i);
 }
 async function refreshShared(key) {
-  const [rs, rl, rp] = await Promise.all([
+  const [rs, rl, rp, re] = await Promise.all([
     api("/status"),
     api("/usage/recent?window_s=43200&bucket_s=300"),
     api("/pv/status", key),
+    api("/pv/energy?days=30", key),
   ]);
   if (rs.ok) renderStatus(await rs.json());
   if (rl.ok) renderGraph(await rl.json());
-  // 401 (no key in this browser) -> null -> renderPv shows the login hint
+  // 401 (no key in this browser) -> null -> renderPv/renderEnergy show hints
   renderPv(rp.ok ? await rp.json().catch(() => null) : null);
+  renderEnergy(re.ok ? await re.json().catch(() => null) : null);
 }
-// Strom & PV card (shared by personal + admin page). `d` is the
-// /pv/status payload (or null on 401/network failure -> hint shown).
+// Strom & PV card (shared by personal + admin page). Reduced per Anton
+// 02.12. to the ESSENTIALS: monthly cost + the expected available surplus
+// (quota share) per user for the next 3 days. `d` is the /pv/status
+// payload (or null on 401/network failure -> hint shown).
 function renderPv(d) {
   const card = document.getElementById("pv-card");
   if (!card) return;
   const rowsEl = document.getElementById("pv-rows");
-  const daysEl = document.getElementById("pv-days");
+  const surfEl = document.getElementById("pv-surf");
   const noteEl = document.getElementById("pv-note");
   const fmtEur = (v) => Number(v || 0).toLocaleString("de-DE",
-    {maximumFractionDigits: 2}) + " €";
+    {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " €";
   const clearRest = () => {
-    if (daysEl) daysEl.innerHTML = "";
+    if (rowsEl) rowsEl.innerHTML = "";
+    if (surfEl) surfEl.innerHTML = "";
     if (noteEl) noteEl.textContent = "";
   };
   if (!d) {
@@ -640,7 +645,6 @@ function renderPv(d) {
   }
   card.hidden = false;
   const q = d.quota || {};
-  const me = d.me || {};
   const soc = d.soc || {};
   const badge = document.getElementById("pv-badge");
   if (badge) {
@@ -655,54 +659,68 @@ function renderPv(d) {
       badge.className = "badge warn";
     }
   }
-  const items = [
-    ["Tages-Quota", q.set ? fmtWh(q.wh) : "–"],
-    ["meine Nutzung", fmtWh(me.used_wh)],
-    ["davon PV-Preis", fmtWh(me.cheap_wh)],
-    ["davon Netzpreis", fmtWh(me.grid_wh)],
-    ["meine Kosten", fmtEur(me.cost_eur)],
-    ["Batterie", soc.pct != null
-      ? Number(soc.pct).toLocaleString("de-DE", {maximumFractionDigits: 0}) + " %" +
-        (soc.ok ? "" : " (Fallback)")
-      : "–"],
-  ];
+  // top row: monthly cost (Anton: "immer für den Monat aufsummiert")
+  // + the daily quota
+  const m = d.monthly || {};
+  const items = [];
+  if (d.master) {
+    const byUser = m.by_user || {};
+    const monthTotal = Object.values(byUser).reduce((a, b) => a + Number(b || 0), 0);
+    items.push(["Tages-Quota", q.set ? fmtWh(q.wh) : "–"]);
+    items.push(["Stromkosten (Monat, alle)", fmtEur(monthTotal)]);
+  } else {
+    items.push(["meine Stromkosten (Monat)", fmtEur(m.me_eur)]);
+    items.push(["Tages-Quota", q.set ? fmtWh(q.wh) : "–"]);
+  }
+  if (soc.pct != null) {
+    items.push(["Batterie", Number(soc.pct).toLocaleString("de-DE",
+      {maximumFractionDigits: 0}) + " %" + (soc.ok ? "" : " (Fallback)")]);
+  }
   if (rowsEl) rowsEl.innerHTML = items.map(([k, v]) =>
     '<div><span class="k">' + k + '</span>' + v + '</div>').join("");
-  if (daysEl) {
-    const daily = (d.forecast || {}).daily || [];
-    const max = Math.max(1, ...daily.map((x) => Number(x.wh) || 0));
-    daysEl.innerHTML = daily.map((x) => {
-      const wh = Number(x.wh) || 0;
-      const h = Math.max(3, Math.round(wh / max * 64));
-      const lab = String(x.date).slice(5).split("-").reverse().join(".");
-      return '<div class="pv-day"><div class="pv-val">' +
-        (wh / 1000).toLocaleString("de-DE", {maximumFractionDigits: 2}) +
-        ' kWh</div><div class="pv-bar" style="height:' + h + 'px"></div>' +
-        '<div class="pv-lab">' + lab + '</div></div>';
-    }).join("");
-  }
-  // per-user table (admin page only — the server only sends `all` to master)
-  const tbody = document.getElementById("pv-users-tbody");
-  if (tbody) {
-    const byUser = ((d.all || {}).by_user) || {};
-    const names = Object.keys(byUser).sort();
-    tbody.innerHTML = names.map((u) => {
-      const r = byUser[u];
-      return "<tr><td>" + u + "</td><td>" + fmtWh(r.used_wh) + "</td><td>" +
-        fmtWh(r.cheap_wh) + "</td><td>" + fmtWh(r.grid_wh) + "</td><td>" +
-        fmtEur(r.cost_eur) + "</td></tr>";
-    }).join("") ||
-      '<tr><td colspan="5" class="muted">Noch kein Verbrauch im Fenster.</td></tr>';
+  // 3-day surplus: expected available (PV-priced) quota per user and day
+  if (surfEl) {
+    const days = d.surplus || [];
+    if (!days.length) {
+      surfEl.innerHTML =
+        '<p class="muted">Keine Quota-Daten (noch kein Fenster beendet).</p>';
+    } else {
+      const names = d.master
+        ? Array.from(new Set(days.flatMap((x) => Object.keys(x.per_user || {}))))
+          .sort()
+        : [];
+      let html = '<table><thead><tr><th>Tag</th><th>verfügbar (gesamt)</th>';
+      if (names.length) {
+        names.forEach((n) => { html += "<th>" + n + "</th>"; });
+      } else {
+        html += "<th>mein Anteil</th>";
+      }
+      html += "</tr></thead><tbody>";
+      for (const x of days) {
+        const dt = new Date(x.date + "T00:00:00");
+        const lab = dt.toLocaleDateString("de-DE",
+          {weekday: "short", day: "2-digit", month: "2-digit"});
+        html += "<tr><td>" + lab + "</td><td>" +
+          fmtWh(x.remaining_wh) + "</td>";
+        if (names.length) {
+          for (const n of names) {
+            html += "<td>" + fmtWh(((x.per_user) || {})[n]) + "</td>";
+          }
+        } else {
+          html += "<td>" + fmtWh(((x.per_user) || {})[d.user]) + "</td>";
+        }
+        html += "</tr>";
+      }
+      surfEl.innerHTML = html + "</tbody></table>";
+    }
   }
   if (noteEl) {
     const p = d.prices || {};
-    const endT = (d.window && d.window.end)
-      ? new Date(d.window.end).toLocaleTimeString("de-DE",
-        {hour: "2-digit", minute: "2-digit"})
-      : "05:00";
-    let t = "Fenster 05:00 → " + endT +
-      " (Tages-Quota = 70 % des 3-Tage-PV-Überschusses ÷ 3, aufgebraucht → " +
-      "Netzpreis). Preise: PV " +
+    let t = "Tages-Quota = 70 % des 3-Tage-PV-Überschusses ÷ 3 " +
+      "(Batterie-Ziel-SoC und Haushaltsverbrauch abgezogen); aufgebraucht → " +
+      "Netzpreis. Verfügbare Überschüsse = Erwartung (Quota-Anteil je nach " +
+      "Vergeben nach dem Verbrauch, kleine zuerst), neu entschieden jeden " +
+      "Tag um 05:00. Preise: PV " +
       Number(p.pv_eur_kwh || 0).toLocaleString("de-DE",
         {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " € · Netz " +
       Number(p.grid_eur_kwh || 0).toLocaleString("de-DE",
@@ -710,6 +728,66 @@ function renderPv(d) {
     if (soc.source === "fallback")
       t += "  ⚠ Batterie-SoC nicht erreichbar – Fallback-Wert verwendet.";
     noteEl.textContent = t;
+  }
+  // Bookkeeping card (admin page only; defined in _ADMIN_JS)
+  if (typeof renderBookkeeping === "function")
+    renderBookkeeping(d.bookkeeping || null);
+}
+// 30-day consumption chart (Anton 02.12.): one bar per day, colored by
+// source — solar (PV-priced quota share, green) vs. grid (blue). `d` is
+// the /pv/energy payload (or null -> hint shown).
+function renderEnergy(d) {
+  const el = document.getElementById("energy-chart");
+  const noteEl = document.getElementById("energy-note");
+  if (!el) return;
+  const legend =
+    '<div class="en-legend"><span><span class="dist-dot" ' +
+    'style="background:#2e9e5b"></span>Solar (PV-Preis)</span>' +
+    '<span><span class="dist-dot" style="background:#4a7dd8"></span>' +
+    "Netz</span></div>";
+  if (!d || !d.rows || !d.rows.length) {
+    el.innerHTML =
+      '<p class="muted">Kein Verbrauch in den letzten 30 Tagen.</p>' + legend;
+    if (noteEl) noteEl.textContent = "";
+    return;
+  }
+  const byDate = {};
+  for (const r of d.rows) byDate[r.date] = r;
+  const n = d.days || 30;
+  const end = new Date(d.rows[d.rows.length - 1].date + "T00:00:00");
+  const pad = (v) => String(v).padStart(2, "0");
+  const cells = [];
+  let max = 0.001;
+  for (let i = n - 1; i >= 0; i--) {
+    const dt = new Date(end);
+    dt.setDate(end.getDate() - i);
+    const key = dt.getFullYear() + "-" + pad(dt.getMonth() + 1) + "-" +
+      pad(dt.getDate());
+    const r = byDate[key] || { solar_wh: 0, grid_wh: 0 };
+    const s = Number(r.solar_wh) || 0;
+    const g = Number(r.grid_wh) || 0;
+    const tot = s + g;
+    if (tot > max) max = tot;
+    cells.push({ key, s, g, tot });
+  }
+  const kwh = (v) => (v / 1000).toLocaleString("de-DE",
+    {maximumFractionDigits: 2});
+  let html = '<div class="en-chart">';
+  for (const c of cells) {
+    const title = c.key + " · " + kwh(c.tot) + " kWh gesamt · Solar " +
+      kwh(c.s) + " · Netz " + kwh(c.g);
+    html += '<div class="en-day" title="' + title + '">' +
+      (c.s > 0 ? '<div class="en-seg solar" style="height:' +
+        Math.max(2, Math.round(c.s / max * 100)) + '%"></div>' : "") +
+      (c.g > 0 ? '<div class="en-seg grid" style="height:' +
+        Math.max(2, Math.round(c.g / max * 100)) + '%"></div>' : "") +
+      "</div>";
+  }
+  el.innerHTML = html + "</div>" + legend;
+  if (noteEl) {
+    noteEl.textContent = d.scope === "all"
+      ? "Alle Nutzer zusammen (Master-Ansicht)."
+      : "Nur deine eigene Nutzung.";
   }
 }
 function initActionBtn(btnId, url, label) {
@@ -853,6 +931,8 @@ function setLoginVisible(v) {
   $("dist-card").hidden = v;
   const pvCard = $("pv-card");
   if (pvCard) pvCard.hidden = v;
+  const enCard = $("energy-card");
+  if (enCard) enCard.hidden = v;
 }
 
 async function refresh() {
@@ -964,8 +1044,17 @@ _PERSONAL_HTML = """<!doctype html>
       <span id="pv-badge" class="badge" style="margin-left:.4rem"></span>
     </h2>
     <div class="row" id="pv-rows"></div>
-    <div class="pv-days" id="pv-days"></div>
-    <p class="muted" id="pv-note" style="margin:.5rem 0 0"></p>
+    <div id="pv-surf" style="margin-top:.6rem"></div>
+    <p class="muted" id="pv-note" style="margin:.6rem 0 0"></p>
+  </section>
+
+  <section class="card" id="energy-card" hidden>
+    <h2>
+      Verbrauch – letzte 30 Tage
+      <span class="muted" style="font-size:.8rem;font-weight:400">· Solar vs. Netz</span>
+    </h2>
+    <div id="energy-chart"></div>
+    <p class="muted" id="energy-note" style="margin:.5rem 0 0"></p>
   </section>
 
   <section class="card" id="usage-card" hidden>
@@ -1050,16 +1139,22 @@ function usageCells(r) {
 function renderAdmin(data, keys) {
   const users = Object.keys(data.users || {}).sort();
   renderDist(data.today);
+  const fmtEur = (v) => Number(v || 0).toLocaleString("de-DE",
+    {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " €";
   let html = "";
   for (const name of users) {
     const t = data.users[name];
+    // Stromkosten (Monat) – aktuelle Kalendermonat, unabhängig vom
+    // gewählten Zeitraum (Anton 02.12.); fehlt, wenn [pv] deaktiviert ist
+    const cost = t.cost_month_eur != null ? fmtEur(t.cost_month_eur) : "–";
     html += "<tr><td>" + name + "</td><td>" + fmtInt(freshPrompt(t)) + "</td><td>" +
       fmtInt(t.completion) + "</td><td>" + fmtInt(t.cached) + "</td><td>" +
       fmtInt(t.requests) + "</td><td>" + fmtSecs(t.compute_seconds) + "</td>" +
-      "<td>" + fmtSecs(t.idle_seconds) + "</td><td>" + fmtWh(t.energy_wh) + "</td></tr>";
+      "<td>" + fmtSecs(t.idle_seconds) + "</td><td>" + fmtWh(t.energy_wh) +
+      "</td><td>" + cost + "</td></tr>";
   }
   $("users-tbody").innerHTML =
-    html || '<tr><td colspan="8" class="muted">Noch keine Nutzungsdaten.</td></tr>';
+    html || '<tr><td colspan="9" class="muted">Noch keine Nutzungsdaten.</td></tr>';
 
   // Keep each user's <details> open/closed state across re-renders:
   // refresh() rebuilds the whole block every 15 s and used to drop the
@@ -1133,8 +1228,96 @@ initWake();
 initStop();
 initMaintenance();
 initPvRefresh();
+initPayments();
 refresh();
 setInterval(refresh, 15000);
+// Buchhaltung (Anton 02.12.): Kosten/Monat, Zahlungen/Monat, offener Stand
+// (alle Kosten − alle Zahlungen) + manuelle Zahlungs-Erfassung.
+function renderBookkeeping(bk) {
+  const card = document.getElementById("book-card");
+  if (!card) return;
+  card.style.display = bk ? "" : "none";
+  if (!bk) return;
+  const fmtEur = (v) => Number(v || 0).toLocaleString("de-DE",
+    {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " €";
+  const names = Object.keys(bk.users || {}).sort();
+  document.getElementById("book-tbody").innerHTML = names.map((u) => {
+    const r = bk.users[u];
+    return "<tr><td>" + u + "</td><td>" + fmtEur(r.cost_month_eur) + "</td>" +
+      "<td>" + fmtEur(r.paid_month_eur) + "</td><td>" +
+      fmtEur(r.open_eur) + "</td></tr>";
+  }).join("") ||
+    '<tr><td colspan="4" class="muted">Noch keine Kosten oder Zahlungen.</td></tr>';
+  // user select of the payment form
+  const sel = document.getElementById("pay-user");
+  const cur = sel.value;
+  sel.innerHTML = names
+    .map((u) => '<option value="' + u + '">' + u + "</option>")
+    .join("");
+  if (names.indexOf(cur) >= 0) sel.value = cur;
+  // last payments (with delete for corrections)
+  const ptbody = document.getElementById("pay-tbody");
+  const pays = bk.payments || [];
+  ptbody.innerHTML = pays.map((p) =>
+    "<tr><td>" + p.date + "</td><td>" + p.user + "</td><td>" +
+    fmtEur(p.amount_eur) + "</td><td>" + (p.note || "") + "</td><td>" +
+    '<button type="button" class="secondary pay-del" data-id="' + p.id +
+    '" title="Zahlung löschen">✕</button></td></tr>'
+  ).join("") ||
+    '<tr><td colspan="5" class="muted">Noch keine Zahlungen erfasst.</td></tr>';
+  ptbody.querySelectorAll(".pay-del").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-id");
+      const key = localStorage.getItem(KEY_SLOT);
+      const r = await fetch("/admin/payments/" + encodeURIComponent(id), {
+        method: "DELETE",
+        headers: key ? { Authorization: "Bearer " + key } : {},
+      });
+      if (r.ok) refresh();
+    });
+  });
+}
+function initPayments() {
+  const form = document.getElementById("pay-form");
+  if (!form) return;
+  const dateEl = document.getElementById("pay-date");
+  const pad = (v) => String(v).padStart(2, "0");
+  const now = new Date();
+  dateEl.value = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" +
+    pad(now.getDate());
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const user = document.getElementById("pay-user").value;
+    const amount = Number(document.getElementById("pay-amount").value);
+    const date = dateEl.value;
+    const note = document.getElementById("pay-note").value.trim();
+    const msg = document.getElementById("pay-msg");
+    if (!user || !amount || amount <= 0 || !date) {
+      msg.textContent = "Bitte Nutzer, Betrag (> 0) und Datum angeben.";
+      return;
+    }
+    const key = localStorage.getItem(KEY_SLOT);
+    const headers = { "Content-Type": "application/json" };
+    if (key) headers.Authorization = "Bearer " + key;
+    const r = await fetch("/admin/payments", {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify({user: user, amount_eur: amount, date: date, note: note}),
+    });
+    let b = {};
+    try { b = await r.json(); } catch (err) { /* ignore */ }
+    if (r.ok) {
+      msg.textContent = "Zahlung erfasst: " + amount.toLocaleString("de-DE") +
+        " € (" + user + ")";
+      document.getElementById("pay-amount").value = "";
+      document.getElementById("pay-note").value = "";
+      refresh();
+    } else {
+      msg.textContent = (b && b.error && b.error.message) ||
+        "Fehler (" + r.status + ")";
+    }
+  });
+}
 // "Prognose neu laden" (master): force-refresh weather + SoC and re-set
 // the current window's quota (e.g. after HA was down at the 05:00 rollover).
 function initPvRefresh() {
@@ -1249,7 +1432,7 @@ _ADMIN_HTML = """<!doctype html>
       <table>
         <thead>
           <tr><th>User</th><th>Prompt (neu)</th><th>Completion</th><th>Cached</th><th>Anfragen</th>
-          <th>Rechenzeit</th><th>Idle</th><th>Strom</th></tr>
+          <th>Rechenzeit</th><th>Idle</th><th>Strom</th><th>Stromkosten (Monat)</th></tr>
         </thead>
         <tbody id="users-tbody"></tbody>
       </table>
@@ -1278,18 +1461,53 @@ _ADMIN_HTML = """<!doctype html>
         Strom &amp; PV
       </h2>
       <div class="row" id="pv-rows"></div>
-      <div class="pv-days" id="pv-days"></div>
-      <h3 style="margin:.9rem 0 .4rem;font-size:.9rem">
-        Alle Nutzer (Fenster 05:00 → 05:00)
-      </h3>
+      <div id="pv-surf" style="margin-top:.6rem"></div>
+      <p class="muted" id="pv-note" style="margin:.6rem 0 0"></p>
+    </section>
+
+    <section class="card" id="book-card">
+      <h2>Buchhaltung – Strom</h2>
       <table>
         <thead>
-          <tr><th>User</th><th>Verbrauch</th><th>davon PV-Preis</th>
-          <th>davon Netzpreis</th><th>Kosten</th></tr>
+          <tr><th>User</th><th>Kosten (Monat)</th><th>Zahlungen (Monat)</th>
+          <th>offener Stand (Gesamt)</th></tr>
         </thead>
-        <tbody id="pv-users-tbody"></tbody>
+        <tbody id="book-tbody"></tbody>
       </table>
-      <p class="muted" id="pv-note" style="margin:.6rem 0 0"></p>
+      <p class="muted" style="margin:.5rem 0 0">
+        Kosten = Verbrauch zum PV-/Netzpreis, aktueller Kalendermonat.
+        Offener Stand = alle Kosten − alle Zahlungen (seit Beginn).
+        Zahlungen werden unten manuell erfasst.
+      </p>
+      <h3 style="margin:.9rem 0 .4rem;font-size:.9rem">Zahlung erfassen</h3>
+      <form id="pay-form">
+        <select id="pay-user" required></select>
+        <input type="number" id="pay-amount" step="0.01" min="0.01"
+          placeholder="Betrag (€)" required>
+        <input type="date" id="pay-date" required>
+        <input type="text" id="pay-note" placeholder="Notiz (optional)"
+          style="flex:1 1 140px;padding:.55rem .7rem;font-size:.95rem;
+          border:1px solid var(--line);border-radius:8px">
+        <button type="submit">Erfassen</button>
+        <span id="pay-msg" class="muted"></span>
+      </form>
+      <h3 style="margin:.9rem 0 .4rem;font-size:.9rem">Letzte Zahlungen</h3>
+      <table>
+        <thead>
+          <tr><th>Datum</th><th>User</th><th>Betrag</th><th>Notiz</th><th></th></tr>
+        </thead>
+        <tbody id="pay-tbody"></tbody>
+      </table>
+    </section>
+
+    <section class="card" id="energy-card">
+      <h2>
+        Verbrauch – letzte 30 Tage
+        <span class="muted" style="font-size:.8rem;font-weight:400">
+          · alle Nutzer, Solar vs. Netz</span>
+      </h2>
+      <div id="energy-chart"></div>
+      <p class="muted" id="energy-note" style="margin:.5rem 0 0"></p>
     </section>
 
     <section class="card">

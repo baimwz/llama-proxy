@@ -29,7 +29,6 @@ import asyncio
 import json
 import logging
 import math
-import os
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,6 +36,7 @@ from pathlib import Path
 import httpx
 
 from .config import PvConfig
+from .store import atomic_write_json
 from .timeutil import TZ
 
 log = logging.getLogger("llama_proxy.pv")
@@ -301,11 +301,7 @@ class PVService:
 
     def save(self) -> None:
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".json.tmp")
-            with tmp.open("w", encoding="utf-8") as fh:
-                json.dump({"version": 1, "series": self.series}, fh)
-            os.replace(tmp, self._path)
+            atomic_write_json(self._path, {"version": 1, "series": self.series})
         except OSError as exc:
             log.warning("PV series save failed: %s", exc)
 

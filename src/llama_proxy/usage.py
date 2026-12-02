@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -39,12 +40,21 @@ def _ensure_row_fields(row: dict) -> None:
 
 
 class UsageTracker:
-    def __init__(self, data_dir: str, flush_interval_s: float) -> None:
+    def __init__(
+        self,
+        data_dir: str,
+        flush_interval_s: float,
+        on_energy: Callable[[str, float], None] | None = None,
+    ) -> None:
         self._dir = Path(data_dir)
         self._path = self._dir / "usage.json"
         self._interval = max(5.0, flush_interval_s)
         self._data: dict[str, dict[str, dict[str, int]]] = {}
         self._last_flush = time.time()
+        # optional energy sink (Stromkosten-Kontingent): called with
+        # (user, energy_wh) for every recorded energy amount. Must be
+        # synchronous — record() is called from the scheduler thread path.
+        self._on_energy = on_energy
         self._load()
 
     def _load(self) -> None:
@@ -96,6 +106,13 @@ class UsageTracker:
         row["generation_seconds"] += float(generation_seconds)
         row["idle_seconds"] += float(idle_seconds)
         row["energy_wh"] += float(energy_wh)
+        # energy event log for the Stromkosten-Kontingent (5:00 windows):
+        # same value as the usage row — single source of truth
+        if self._on_energy is not None and energy_wh and float(energy_wh) > 0:
+            try:
+                self._on_energy(user, float(energy_wh))
+            except Exception:  # noqa: BLE001 - accounting must never break usage
+                log.exception("on_energy callback failed")
 
     def flush(self) -> None:
         try:

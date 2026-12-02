@@ -99,6 +99,51 @@ class TokenizerConfig:
 
 
 @dataclass
+class PvConfig:
+    """Strom & PV: forecast plant, battery, prices, SoC source.
+
+    ``enabled = false`` (default) keeps the feature off — the coordinates
+    and battery values below are placeholders that belong in the local
+    config.toml (they are machine-specific, like the LAN prefix).
+    """
+
+    enabled: bool = False
+    # -- plant / location ----------------------------------------------------
+    latitude: float = 52.52
+    longitude: float = 13.40
+    azimuth_deg: float = 180.0  # 180 = due South
+    tilt_deg: float = 35.0
+    dc_power_w: float = 800.0  # installed DC power (Wp)
+    inverter_power_w: float = 800.0
+    inverter_eff: float = 0.97
+    temp_coeff_pct_per_k: float = -0.4  # module temperature coefficient
+    shading: float = 1.0  # static shading factor (0..1)
+    diffuse_eff: float = 1.0  # diffuse radiation efficiency (0..1)
+    albedo: float = 0.2  # ground reflectivity (0..1)
+    # -- battery / household ---------------------------------------------------
+    battery_kwh: float = 30.0  # usable battery size
+    soc_min_pct: float = 10.0  # informational: battery never discharges below
+    soc_target_pct: float = 50.0  # charge target by 05:00
+    household_kwh_day: float = 12.0  # household baseline per day
+    # -- quota ------------------------------------------------------------------
+    safety_factor: float = 0.7  # only 70 % of the forecast surplus is granted
+    forecast_days: int = 3  # quota horizon (days)
+    # -- prices (EUR per kWh) -----------------------------------------------------
+    price_pv_eur_kwh: float = 0.07
+    price_grid_eur_kwh: float = 0.35
+    # -- sources ------------------------------------------------------------------
+    refresh_interval_s: float = 1800.0  # Open-Meteo refresh (~30 min)
+    soc_interval_s: float = 1800.0  # SoC refresh (~30 min)
+    series_days: int = 45  # PV series history to keep
+    # Home Assistant SoC (empty url/entity = disabled -> fallback value)
+    ha_url: str = ""
+    ha_token: str = ""  # SECRET: never in the public repo
+    ha_entity: str = ""
+    ha_json_path: str = "state"  # dotted path to the SoC value
+    soc_fallback_pct: float = 50.0  # used when HA is unreachable
+
+
+@dataclass
 class Config:
     proxy: ProxyConfig
     llm: LlmConfig
@@ -107,6 +152,7 @@ class Config:
     usage: UsageConfig
     users: UsersConfig
     tokenizer: TokenizerConfig
+    pv: PvConfig
 
     @classmethod
     def defaults(cls) -> Config:
@@ -118,6 +164,7 @@ class Config:
             UsageConfig(),
             UsersConfig(),
             TokenizerConfig(),
+            PvConfig(),
         )
 
     @classmethod
@@ -144,6 +191,7 @@ class Config:
             "usage": cfg.usage,
             "users": cfg.users,
             "tokenizer": cfg.tokenizer,
+            "pv": cfg.pv,
         }
         for section, value in raw.items():
             target = sections.get(section)
@@ -191,3 +239,29 @@ class Config:
             raise ConfigError("power.ssh_key_path is required when power.ssh_host is set")
         if self.power.ssh_key_path and not self.power.ssh_host:
             raise ConfigError("power.ssh_host is required when power.ssh_key_path is set")
+        # PV / quota section (only checked when the feature is enabled)
+        if self.pv.enabled:
+            if not -90 <= self.pv.latitude <= 90:
+                raise ConfigError("pv.latitude must be -90..90")
+            if not -180 <= self.pv.longitude <= 180:
+                raise ConfigError("pv.longitude must be -180..180")
+            if not 0 <= self.pv.tilt_deg <= 90:
+                raise ConfigError("pv.tilt_deg must be 0..90")
+            if self.pv.dc_power_w <= 0 or self.pv.inverter_power_w <= 0:
+                raise ConfigError("pv.dc_power_w / pv.inverter_power_w must be > 0")
+            if not 0 < self.pv.inverter_eff <= 1:
+                raise ConfigError("pv.inverter_eff must be 0..1")
+            if not 0 <= self.pv.battery_kwh:
+                raise ConfigError("pv.battery_kwh must be >= 0")
+            if not 0 <= self.pv.soc_target_pct <= 100:
+                raise ConfigError("pv.soc_target_pct must be 0..100")
+            if self.pv.household_kwh_day < 0:
+                raise ConfigError("pv.household_kwh_day must be >= 0")
+            if not 0 < self.pv.safety_factor <= 1:
+                raise ConfigError("pv.safety_factor must be 0..1")
+            if self.pv.forecast_days < 1:
+                raise ConfigError("pv.forecast_days must be >= 1")
+            if self.pv.price_pv_eur_kwh < 0 or self.pv.price_grid_eur_kwh < 0:
+                raise ConfigError("pv prices must be >= 0")
+            if not 0 <= self.pv.soc_fallback_pct <= 100:
+                raise ConfigError("pv.soc_fallback_pct must be 0..100")

@@ -9,6 +9,7 @@ from aiohttp import web
 
 from . import __version__
 from .auth import Auth
+from .billing import CostLedger, QuotaService
 from .config import Config
 from .conversation import ConversationTracker
 from .keys import KeyStore
@@ -16,10 +17,12 @@ from .llmclient import LLMClient
 from .load import RecentLoad
 from .metrics import Metrics
 from .power import PowerManager
+from .pv import PVService, SoCSource
 from .ratelimit import RateLimiter
 from .routes_admin import setup as setup_admin
 from .routes_openai import setup as setup_openai
 from .routes_ops import setup as setup_ops
+from .routes_pv import setup as setup_pv
 from .routes_web import setup as setup_web
 from .scheduler import Scheduler
 from .state import JobQueue
@@ -54,6 +57,18 @@ def create_app(cfg: Config) -> web.Application:
         default_requests_per_hour=cfg.users.default_requests_per_hour,
         default_tokens_per_day=cfg.users.default_tokens_per_day,
     )
+    # Strom & PV (opt-in via [pv] enabled = true): forecast service, SoC
+    # source, cost ledger (5:00 windows) and the quota rollover.
+    if cfg.pv.enabled:
+        ledger = CostLedger(cfg.pv, cfg.usage.data_dir)
+        app["ledger"] = ledger
+        app["pv"] = PVService(cfg.pv, cfg.usage.data_dir)
+        app["soc"] = SoCSource(cfg.pv)
+        app["quota"] = QuotaService(cfg.pv, app["pv"], app["soc"], ledger)
+        # re-wire the energy hook: the ledger must see every recorded Wh
+        # (jobs + attributed idle time) before the usage tracker is used
+        app["usage"]._on_energy = ledger.record
+
     app["limiter"] = RateLimiter()
     app["auth"] = Auth(app["keys"], app["limiter"], app["usage"])
     app["scheduler"] = Scheduler(
@@ -101,12 +116,24 @@ def create_app(cfg: Config) -> web.Application:
             ),
             asyncio.create_task(app["usage"].flush_loop(), name="usage-flush"),
         ]
+        if app.get("pv") is not None:
+            tasks += [
+                asyncio.create_task(app["pv"].refresh_loop(), name="pv-refresh"),
+                asyncio.create_task(app["soc"].refresh_loop(), name="soc-refresh"),
+                asyncio.create_task(app["quota"].quota_loop(), name="quota-rollover"),
+                asyncio.create_task(app["ledger"].flush_loop(), name="cost-flush"),
+            ]
         app["tasks"] = tasks
 
     async def on_cleanup(_app: web.Application) -> None:
         for t in app.get("tasks", []):
             t.cancel()
         await asyncio.gather(*app.get("tasks", []), return_exceptions=True)
+        if app.get("ledger") is not None:
+            app["ledger"].flush()  # persist pending energy events
+        if app.get("pv") is not None:
+            await app["pv"].aclose()
+            await app["soc"].aclose()
         await app["power"].aclose()
         await app["llm"].close()
 
@@ -116,6 +143,7 @@ def create_app(cfg: Config) -> web.Application:
     setup_openai(app)
     setup_ops(app)
     setup_admin(app)
+    setup_pv(app)
     setup_web(app)
     return app
 

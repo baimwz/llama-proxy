@@ -389,6 +389,16 @@ summary { cursor: pointer; color: var(--accent); font-weight: 600; }
                font-size: .82rem; }
 .dist-dot { display: inline-block; width: .6em; height: .6em; border-radius: 2px;
             margin-right: .35em; }
+/* Strom & PV card */
+.pv-days { display: flex; gap: .5rem; align-items: flex-end; height: 92px;
+           margin: .75rem 0 .25rem; }
+.pv-day { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column;
+          align-items: center; justify-content: flex-end; gap: .3rem; }
+.pv-bar { width: 70%; max-width: 56px; min-height: 3px;
+          background: linear-gradient(180deg, #ffd75e, #f5a623);
+          border-radius: 4px 4px 0 0; }
+.pv-lab { font-size: .72rem; color: var(--muted); }
+.pv-val { font-size: .75rem; }
 """
 
 _STATUS_JS = """
@@ -587,13 +597,120 @@ function renderDist(t) {
     item("#2e9e5b", "Generation", g) +
     item("#b9c2cf", "Idle", i);
 }
-async function refreshShared() {
-  const [rs, rl] = await Promise.all([
+async function refreshShared(key) {
+  const [rs, rl, rp] = await Promise.all([
     api("/status"),
     api("/usage/recent?window_s=43200&bucket_s=300"),
+    api("/pv/status", key),
   ]);
   if (rs.ok) renderStatus(await rs.json());
   if (rl.ok) renderGraph(await rl.json());
+  // 401 (no key in this browser) -> null -> renderPv shows the login hint
+  renderPv(rp.ok ? await rp.json().catch(() => null) : null);
+}
+// Strom & PV card (shared by personal + admin page). `d` is the
+// /pv/status payload (or null on 401/network failure -> hint shown).
+function renderPv(d) {
+  const card = document.getElementById("pv-card");
+  if (!card) return;
+  const rowsEl = document.getElementById("pv-rows");
+  const daysEl = document.getElementById("pv-days");
+  const noteEl = document.getElementById("pv-note");
+  const fmtEur = (v) => Number(v || 0).toLocaleString("de-DE",
+    {maximumFractionDigits: 2}) + " €";
+  const clearRest = () => {
+    if (daysEl) daysEl.innerHTML = "";
+    if (noteEl) noteEl.textContent = "";
+  };
+  if (!d) {
+    // 401 / network failure: no identity for this browser
+    card.hidden = false;
+    if (rowsEl) rowsEl.innerHTML =
+      '<span class="muted">Bitte mit API-Key anmelden ' +
+      '(Anmeldekarte auf dieser Seite), um die PV- und Quota-Daten zu sehen.</span>';
+    clearRest();
+    return;
+  }
+  if (d.enabled === false) {
+    card.hidden = false;
+    if (rowsEl) rowsEl.innerHTML =
+      '<span class="muted">' + (d.message || "PV-Dienst ist deaktiviert.") + '</span>';
+    clearRest();
+    return;
+  }
+  card.hidden = false;
+  const q = d.quota || {};
+  const me = d.me || {};
+  const soc = d.soc || {};
+  const badge = document.getElementById("pv-badge");
+  if (badge) {
+    if (q.set && (q.wh || 0) > 0) {
+      badge.textContent = "Quota aktiv";
+      badge.className = "badge ok";
+    } else if (q.set) {
+      badge.textContent = "keine Quota – alles Netzpreis";
+      badge.className = "badge warn";
+    } else {
+      badge.textContent = "Quota wird berechnet …";
+      badge.className = "badge warn";
+    }
+  }
+  const items = [
+    ["Tages-Quota", q.set ? fmtWh(q.wh) : "–"],
+    ["meine Nutzung", fmtWh(me.used_wh)],
+    ["davon PV-Preis", fmtWh(me.cheap_wh)],
+    ["davon Netzpreis", fmtWh(me.grid_wh)],
+    ["meine Kosten", fmtEur(me.cost_eur)],
+    ["Batterie", soc.pct != null
+      ? Number(soc.pct).toLocaleString("de-DE", {maximumFractionDigits: 0}) + " %" +
+        (soc.ok ? "" : " (Fallback)")
+      : "–"],
+  ];
+  if (rowsEl) rowsEl.innerHTML = items.map(([k, v]) =>
+    '<div><span class="k">' + k + '</span>' + v + '</div>').join("");
+  if (daysEl) {
+    const daily = (d.forecast || {}).daily || [];
+    const max = Math.max(1, ...daily.map((x) => Number(x.wh) || 0));
+    daysEl.innerHTML = daily.map((x) => {
+      const wh = Number(x.wh) || 0;
+      const h = Math.max(3, Math.round(wh / max * 64));
+      const lab = String(x.date).slice(5).split("-").reverse().join(".");
+      return '<div class="pv-day"><div class="pv-val">' +
+        (wh / 1000).toLocaleString("de-DE", {maximumFractionDigits: 2}) +
+        ' kWh</div><div class="pv-bar" style="height:' + h + 'px"></div>' +
+        '<div class="pv-lab">' + lab + '</div></div>';
+    }).join("");
+  }
+  // per-user table (admin page only — the server only sends `all` to master)
+  const tbody = document.getElementById("pv-users-tbody");
+  if (tbody) {
+    const byUser = ((d.all || {}).by_user) || {};
+    const names = Object.keys(byUser).sort();
+    tbody.innerHTML = names.map((u) => {
+      const r = byUser[u];
+      return "<tr><td>" + u + "</td><td>" + fmtWh(r.used_wh) + "</td><td>" +
+        fmtWh(r.cheap_wh) + "</td><td>" + fmtWh(r.grid_wh) + "</td><td>" +
+        fmtEur(r.cost_eur) + "</td></tr>";
+    }).join("") ||
+      '<tr><td colspan="5" class="muted">Noch kein Verbrauch im Fenster.</td></tr>';
+  }
+  if (noteEl) {
+    const p = d.prices || {};
+    const endT = (d.window && d.window.end)
+      ? new Date(d.window.end).toLocaleTimeString("de-DE",
+        {hour: "2-digit", minute: "2-digit"})
+      : "05:00";
+    let t = "Fenster 05:00 → " + endT +
+      " (Tages-Quota = 70 % des 3-Tage-PV-Überschusses ÷ 3, aufgebraucht → " +
+      "Netzpreis). Preise: PV " +
+      Number(p.pv_eur_kwh || 0).toLocaleString("de-DE",
+        {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " € · Netz " +
+      Number(p.grid_eur_kwh || 0).toLocaleString("de-DE",
+        {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " € je kWh.";
+    if (soc.source === "fallback")
+      t += "  ⚠ Batterie-SoC nicht erreichbar – Fallback-Wert verwendet.";
+    noteEl.textContent = t;
+  }
 }
 function initActionBtn(btnId, url, label) {
   const btn = document.getElementById(btnId);
@@ -607,7 +724,7 @@ function initActionBtn(btnId, url, label) {
       let b = {};
       try { b = await r.json(); } catch (e) { /* ignore */ }
       msg.textContent = (b && b.message) || (r.ok ? "OK" : "Fehler (" + r.status + ")");
-      refreshShared();
+      refreshShared(localStorage.getItem(KEY_SLOT));
     } catch (e) {
       msg.textContent = "Fehler: " + e;
     }
@@ -641,7 +758,7 @@ function initStop() {
       let b = {};
       try { b = await r.json(); } catch (e) { /* ignore */ }
       msg.textContent = (b && b.message) || (r.ok ? "OK" : "Fehler (" + r.status + ")");
-      refreshShared();
+      refreshShared(key);
     } catch (e) {
       msg.textContent = "Fehler: " + e;
     }
@@ -683,7 +800,7 @@ function initMaintenance() {
       const fallback = r.ok ? "OK" : "Fehler (" + r.status + ")";
       msg.textContent =
         (b && (b.message || (b.error && b.error.message))) || fallback;
-      refreshShared();
+      refreshShared(localStorage.getItem(KEY_SLOT));
     } catch (e) {
       msg.textContent = "Fehler: " + e;
     }
@@ -734,6 +851,8 @@ function setLoginVisible(v) {
   $("login-card").hidden = !v;
   $("usage-card").hidden = v;
   $("dist-card").hidden = v;
+  const pvCard = $("pv-card");
+  if (pvCard) pvCard.hidden = v;
 }
 
 async function refresh() {
@@ -752,7 +871,7 @@ async function refresh() {
     } catch (e) { /* keep default */ }
     $("login-error").textContent = msg;
   }
-  await refreshShared();
+  await refreshShared(key);
 }
 
 $("login-form").addEventListener("submit", (e) => {
@@ -837,6 +956,16 @@ _PERSONAL_HTML = """<!doctype html>
       GPU-Auslastung je 5-Minuten-Bucket (Busy-Sekunden ÷ 5 min, max. 100 %)
       über die letzten 12 Stunden – alle Nutzer zusammen, rollierendes Fenster.
     </p>
+  </section>
+
+  <section class="card" id="pv-card" hidden>
+    <h2>
+      Strom &amp; PV
+      <span id="pv-badge" class="badge" style="margin-left:.4rem"></span>
+    </h2>
+    <div class="row" id="pv-rows"></div>
+    <div class="pv-days" id="pv-days"></div>
+    <p class="muted" id="pv-note" style="margin:.5rem 0 0"></p>
   </section>
 
   <section class="card" id="usage-card" hidden>
@@ -982,7 +1111,7 @@ async function refresh() {
     setLoginVisible(false);
     $("admin-error").textContent = "";
   }
-  await refreshShared();
+  await refreshShared(key);
 }
 
 $("login-form").addEventListener("submit", (e) => {
@@ -1003,8 +1132,40 @@ $("days-select").addEventListener("change", (e) => {
 initWake();
 initStop();
 initMaintenance();
+initPvRefresh();
 refresh();
 setInterval(refresh, 15000);
+// "Prognose neu laden" (master): force-refresh weather + SoC and re-set
+// the current window's quota (e.g. after HA was down at the 05:00 rollover).
+function initPvRefresh() {
+  const btn = document.getElementById("pv-refresh-btn");
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    const msg = document.getElementById("pv-refresh-msg");
+    msg.textContent = "Lade Prognose + SoC neu …";
+    try {
+      const key = localStorage.getItem(KEY_SLOT);
+      const headers = key ? { Authorization: "Bearer " + key } : {};
+      const r = await fetch("/admin/pv/refresh", { method: "POST", headers });
+      let b = {};
+      try { b = await r.json(); } catch (e) { /* ignore */ }
+      if (r.ok) {
+        const q = b.quota || {};
+        msg.textContent = "OK – Quota jetzt " +
+          (q.quota_wh != null ? (q.quota_wh / 1000).toLocaleString("de-DE",
+            {maximumFractionDigits: 2}) + " kWh/Tag" : "–");
+      } else {
+        msg.textContent = (b && b.error && b.error.message) ||
+          "Fehler (" + r.status + ")";
+      }
+      refresh();
+    } catch (e) {
+      msg.textContent = "Fehler: " + e;
+    }
+    btn.disabled = false;
+  });
+}
 """
 
 _ADMIN_HTML = """<!doctype html>
@@ -1106,6 +1267,29 @@ _ADMIN_HTML = """<!doctype html>
     <section class="card">
       <h2>Nutzer – pro Tag</h2>
       <div id="daily-block"></div>
+    </section>
+
+    <section class="card" id="pv-card">
+      <h2>
+        <span style="float:right">
+          <button id="pv-refresh-btn" type="button" class="secondary">Prognose neu laden</button>
+          <span id="pv-refresh-msg" class="muted"></span>
+        </span>
+        Strom &amp; PV
+      </h2>
+      <div class="row" id="pv-rows"></div>
+      <div class="pv-days" id="pv-days"></div>
+      <h3 style="margin:.9rem 0 .4rem;font-size:.9rem">
+        Alle Nutzer (Fenster 05:00 → 05:00)
+      </h3>
+      <table>
+        <thead>
+          <tr><th>User</th><th>Verbrauch</th><th>davon PV-Preis</th>
+          <th>davon Netzpreis</th><th>Kosten</th></tr>
+        </thead>
+        <tbody id="pv-users-tbody"></tbody>
+      </table>
+      <p class="muted" id="pv-note" style="margin:.6rem 0 0"></p>
     </section>
 
     <section class="card">

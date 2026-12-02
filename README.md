@@ -14,6 +14,7 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
 │  • idle shutdown      (SSH `sudo poweroff` after 20 min, configurable)           │
 │  • consented shutdown (per-user „Server abschalten", all active agree)           │
 │  • maintenance mode (server stays on – idle & stop shutdown blocked)             │
+│  • PV forecast + daily electricity-cost quota (opt-in, [pv] enabled)            │
 │  • prefill scheduler  (large prompts run exclusively)                            │
 │  • local token counting (HuggingFace tokenizers, heuristic fallback)             │
 │  • web UI (personal + admin), 12 h load graph, Prometheus /metrics               │
@@ -77,6 +78,17 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
   - admin CLI + admin API to manage keys while the proxy keeps running
     (the key file is hot-reloaded on change)
   - a master key (admin) plus "open dev mode" when no keys are configured at all
+- **PV forecast & electricity-cost quota (phase 4, opt-in)**
+  - 3-day PV production forecast from a small in-house solar model
+    (solar position + plane-of-array irradiance + module temperature, driven by
+    the free [Open-Meteo](https://open-meteo.com) forecast API)
+  - battery state of charge (SoC) from Home Assistant, with a configurable
+    fallback value when HA is unreachable
+  - daily quota: the forecast 3-day *surplus* (PV + battery minus household
+    baseline and the 05:00 charge target) × a safety factor, divided by 3
+  - consumption inside a 05:00→05:00 window is billed at the (low) PV price
+    while the quota lasts, at the grid price after – shown per user on the web
+  - **disabled by default** (`[pv] enabled = false`); no extra dependencies
 
 ## Endpoints
 
@@ -105,6 +117,9 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
 | DELETE | `/admin/keys/{name}`| **master key** – remove a user                   |
 | GET    | `/admin/usage`      | **master key** – per-user totals (`?days=N`)     |
 | POST   | `/admin/maintenance`| **master key** – enable/disable maintenance mode (`{"enabled": bool}`) |
+| GET    | `/pv/status`        | current 05:00→05:00 window, quota, SoC, 3-day forecast, own costs (all users: master only); identity required, 503 when `[pv]` is disabled |
+| GET    | `/pv/forecast`      | hourly PV Wh series, `?hours=N` (default 48, max 168); identity required |
+| POST   | `/admin/pv/refresh` | **master key** – force-refresh weather + SoC and re-set the current window's quota |
 
 ## Web UI
 
@@ -113,8 +128,8 @@ endpoints above, refreshed every 15 s with a 1 s local tick for counters:
 
 | Page | Who | Shows |
 |---|---|---|
-| `/` (personal) | any valid key, or the configured LAN fallback | live status, wake/stop buttons, 12 h load graph, my usage (7/30/90 days), today's server-on time split, maintenance-mode note (read-only) |
-| `/admin` | master key only | the same status + graph, all users (sums and per day), key list with limits, Wartungsmodus button |
+| `/` (personal) | any valid key, or the configured LAN fallback | live status, wake/stop buttons, 12 h load graph, my usage (7/30/90 days), today's server-on time split, maintenance-mode note (read-only), PV & quota card (when `[pv]` is enabled) |
+| `/admin` | master key only | the same status + graph, all users (sums and per day), key list with limits, Wartungsmodus button, PV & quota card with a per-user cost table and a "Prognose neu laden" button |
 
 **Identity (fail closed):** a valid key always wins. Without a key, requests
 whose source IP matches `proxy.lan_prefix` get the `lan_fallback_user`
@@ -413,6 +428,8 @@ nothing is broken. The only disk writes are:
 - `data/usage.json` – one small atomic write per flush interval (default 60 s)
 - `data/tokenizer.json` – one download on first start (~3 MB)
 - `data/maintenance.json` – only when the maintenance mode is toggled
+- `data/pv_series.json` + `data/costs.json` – only when `[pv]` is enabled
+  (periodic atomic writes: PV series per refresh, cost ledger per flush)
 - the config file, only when you edit it
 
 On an SD card (Raspberry Pi) that keeps wear negligible. If you want zero
@@ -450,6 +467,54 @@ Per user per day (web tables, `/usage/me`, `/admin/usage`):
 The 12 h load graph additionally keeps a rolling ring buffer of GPU busy
 seconds (12 h retention) – the only long-term load series.
 
+## PV forecast & electricity-cost quota (phase 4, opt-in)
+
+Answers one question: *how much LLM compute can I run today on my own solar
+power?* The proxy turns a 3-day PV forecast plus the battery state of charge
+into a **daily energy quota**; usage inside each 05:00→05:00 window is billed
+at the (low) self-consumption price until the quota is used up, and at the
+grid price afterwards. This is a cost *estimate* for friends' fair use, not
+bill-accurate metering.
+
+**Model (all values configurable under `[pv]`):**
+
+- **PV forecast** – Open-Meteo hourly irradiance (DNI/DHI/GHI) + temperature,
+  `timezone=auto` (local wall clock), refreshed every 30 min and persisted to
+  `data/pv_series.json` (45-day rolling window, survives restarts; a failed
+  refresh keeps the old series and reports the error).
+- **Solar model** – in-house implementation (solar position per
+  Meeus/Grena, plane-of-array beam + isotropic diffuse + ground reflection,
+  cell temperature `T_cell = T_amb + 0.03·POA` per Ross, module temperature
+  coefficient, inverter clipping at `inverter_power_w`): no external
+  dependencies, MIT-licensed.
+- **Battery** – 30 kWh usable, never below `soc_min_pct` (10 %), charged to
+  `soc_target_pct` (50 %) by 05:00; household baseline `household_kwh_day`
+  (12 kWh/day) is subtracted from the surplus.
+- **Quota** – once per window (05:00, plus a catch-up on startup if the
+  window has none yet):
+  `pool = max(0, SoC_start + Σ PV(3 d) − 3·household − SoC_target)`,
+  `quota/day = pool × safety_factor(0.7) / 3`
+- **Allocation** – when the quota is exhausted the remainder is split
+  *small-consumer-first* (ascending energy use) so light users keep some
+  cheap energy and heavy users absorb the grid-price share.
+- **SoC source** – Home Assistant REST (`ha_url` + `ha_token` + `ha_entity`,
+  JSON path configurable), polled every 30 min; any failure falls back to
+  `soc_fallback_pct` (the UI marks it "Fallback").
+
+**Data files** (both git-ignored, in `usage.data_dir`):
+
+- `data/pv_series.json` – hourly PV Wh series (naive local wall-clock keys)
+- `data/costs.json` – per-user energy events (unix timestamps) + the last 8
+  windows' quota/billing, atomic writes
+
+**Web:** the PV & quota card (both pages) shows the current window,
+daily quota, your used/PV/grid split and cost, the battery SoC, a 3-day
+bar chart, and the price note; the admin card additionally lists every
+user's split and offers "Prognose neu laden" (master: forces a weather +
+SoC refresh and re-sets the current quota, e.g. after HA was down at the
+05:00 rollover). Without a key (or when `[pv]` is disabled) the card shows
+a hint instead of data.
+
 ## Configuration reference
 
 See [`config.example.toml`](config.example.toml) for the annotated template.
@@ -476,6 +541,17 @@ Key settings:
 | `users.default_max_priority` | 10 | `X-Priority` ceiling for new keys |
 | `users.default_requests_per_hour` | 0 | per-hour limit for new keys (0 = unlimited) |
 | `users.default_tokens_per_day` | 0 | per-day token limit for new keys (0 = unlimited) |
+| `pv.enabled` | **false** | turn the PV forecast + cost quota on (opt-in) |
+| `pv.latitude` / `pv.longitude` | 52.52 / 13.40 | your plant location (placeholders – set yours) |
+| `pv.azimuth_deg` / `pv.tilt_deg` | 180 / 35 | panel orientation / tilt |
+| `pv.dc_power_w` / `pv.inverter_power_w` | 800 / 800 | installed DC / inverter output power |
+| `pv.battery_kwh` / `pv.soc_target_pct` | 30.0 / 50.0 | usable battery size / 05:00 charge target |
+| `pv.household_kwh_day` | 12.0 | household baseline (kWh/day) |
+| `pv.safety_factor` | 0.7 | fraction of the forecast surplus granted as quota |
+| `pv.forecast_days` | 3 | quota horizon |
+| `pv.price_pv_eur_kwh` / `pv.price_grid_eur_kwh` | 0.07 / 0.35 | self-consumption / grid price (EUR/kWh) |
+| `pv.ha_url` / `pv.ha_token` / `pv.ha_entity` | – / – / – | Home Assistant SoC source (empty = fallback) |
+| `pv.soc_fallback_pct` | 50.0 | SoC used when HA is unreachable |
 
 ## Monitoring
 
@@ -538,6 +614,8 @@ Selected metrics: `llama_proxy_state`, `llama_proxy_queue_size`,
 - [x] Phase 2: per-user API keys, priorities, rate limits, usage per user
 - [x] Phase 3: web UI (personal + admin), consented shutdown, 12 h load graph,
       Prefill/Generation + idle split + energy (Wh)
+- [x] Phase 4: PV forecast (Open-Meteo, in-house solar model) +
+      electricity-cost quota (05:00→05:00 windows, SoC via Home Assistant)
 - [ ] (optional) Grafana dashboards, scheduled off-windows
 
 ## License

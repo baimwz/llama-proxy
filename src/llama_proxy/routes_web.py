@@ -389,14 +389,29 @@ summary { cursor: pointer; color: var(--accent); font-weight: 600; }
                font-size: .82rem; }
 .dist-dot { display: inline-block; width: .6em; height: .6em; border-radius: 2px;
             margin-right: .35em; }
-/* Energie-Chart (30 Tage, Solar/Netz) */
-.en-chart { display: flex; align-items: flex-end; gap: 2px; height: 130px;
-            border: 1px solid var(--line); border-radius: 6px; padding: 4px; }
+/* Energie-Chart (30 Tage, Solar/Netz) mit Achsenbeschriftung */
+.en-yunit { width: 46px; box-sizing: border-box; padding-right: 7px;
+            text-align: right; font-size: .72rem; color: var(--muted); }
+.en-plot { display: flex; align-items: stretch; margin-top: .4rem; }
+.en-yaxis { position: relative; width: 46px; flex: 0 0 auto; }
+.en-yaxis span { position: absolute; right: 7px; transform: translateY(50%);
+                 font-size: .72rem; color: var(--muted); line-height: 1;
+                 white-space: nowrap; }
+.en-chart { flex: 1 1 0; min-width: 0; height: 130px; display: flex;
+            align-items: flex-end; gap: 2px; box-sizing: border-box;
+            border-left: 1px solid var(--line);
+            border-bottom: 1px solid var(--line); padding: 0 3px 0 2px; }
 .en-day { flex: 1 1 0; min-width: 0; height: 100%; display: flex;
           flex-direction: column; justify-content: flex-end; }
 .en-seg { width: 100%; }
 .en-seg.solar { background: #2e9e5b; }
 .en-seg.grid { background: #4a7dd8; border-radius: 2px 2px 0 0; }
+.en-xaxis { display: flex; margin: .3rem 0 0 47px; }
+.en-xcells { flex: 1 1 0; min-width: 0; display: flex; gap: 2px;
+             padding: 0 3px 0 2px; box-sizing: border-box; }
+.en-xcells span { flex: 1 1 0; min-width: 0; font-size: .72rem;
+                  color: var(--muted); line-height: 1.2; white-space: nowrap;
+                  overflow: hidden; }
 .en-legend { display: flex; gap: 1.1rem; flex-wrap: wrap; margin-top: .45rem;
              font-size: .82rem; }
 """
@@ -745,19 +760,21 @@ function renderEnergy(d) {
     'style="background:#2e9e5b"></span>Solar (PV-Preis)</span>' +
     '<span><span class="dist-dot" style="background:#4a7dd8"></span>' +
     "Netz</span></div>";
-  if (!d || !d.rows || !d.rows.length) {
+  if (!d) {
     el.innerHTML =
-      '<p class="muted">Kein Verbrauch in den letzten 30 Tagen.</p>' + legend;
+      '<p class="muted">Keine Daten (Netzwerkfehler o. ä.).</p>' + legend;
     if (noteEl) noteEl.textContent = "";
     return;
   }
+  const rows = d.rows || [];
   const byDate = {};
-  for (const r of d.rows) byDate[r.date] = r;
+  for (const r of rows) byDate[r.date] = r;
   const n = d.days || 30;
-  const end = new Date(d.rows[d.rows.length - 1].date + "T00:00:00");
+  // Rechtskante = heute (lokal) → "heute" steht immer am rechten Rand
+  const end = new Date();
   const pad = (v) => String(v).padStart(2, "0");
   const cells = [];
-  let max = 0.001;
+  let max = 0;
   for (let i = n - 1; i >= 0; i--) {
     const dt = new Date(end);
     dt.setDate(end.getDate() - i);
@@ -770,24 +787,72 @@ function renderEnergy(d) {
     if (tot > max) max = tot;
     cells.push({ key, s, g, tot });
   }
+  // Y-Achse: Maximum auf eine runde Größe (1/1.5/2/2.5/3/4/5/6/8 × 10^k)
+  const niceCeil = (v) => {
+    const b = Math.pow(10, Math.floor(Math.log10(v)));
+    for (const f of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10])
+      if (v <= f * b) return f * b;
+    return 10 * b;
+  };
+  const amax = max > 0 ? niceCeil(max) : 1;  // Wh
+  const fmtK = (v) =>
+    Number(v.toFixed(2)).toLocaleString("de-DE", {maximumFractionDigits: 2});
   const kwh = (v) => (v / 1000).toLocaleString("de-DE",
     {maximumFractionDigits: 2});
-  let html = '<div class="en-chart">';
-  for (const c of cells) {
-    const title = c.key + " · " + kwh(c.tot) + " kWh gesamt · Solar " +
-      kwh(c.s) + " · Netz " + kwh(c.g);
-    html += '<div class="en-day" title="' + title + '">' +
-      (c.s > 0 ? '<div class="en-seg solar" style="height:' +
-        Math.max(2, Math.round(c.s / max * 100)) + '%"></div>' : "") +
-      (c.g > 0 ? '<div class="en-seg grid" style="height:' +
-        Math.max(2, Math.round(c.g / max * 100)) + '%"></div>' : "") +
-      "</div>";
-  }
-  el.innerHTML = html + "</div>" + legend;
+  // Y-Achse: 5 Ticks von 0 bis amax (in kWh)
+  const yaxis =
+    '<div class="en-yaxis">' +
+    [0, 0.25, 0.5, 0.75, 1]
+      .map((f) =>
+        '<span style="bottom:' + f * 100 + '%">' + fmtK((f * amax) / 1000) +
+        "</span>"
+      ).join("") +
+    "</div>";
+  // Balken (gestapelt: Solar unten, Netz oben), Skala = amax
+  const chart =
+    '<div class="en-chart">' +
+    cells
+      .map((c) => {
+        const title = c.key + " · " + kwh(c.tot) + " kWh gesamt · Solar " +
+          kwh(c.s) + " · Netz " + kwh(c.g);
+        return (
+          '<div class="en-day" title="' + title + '">' +
+          (c.s > 0
+            ? '<div class="en-seg solar" style="height:' +
+              Math.max(2, Math.round((c.s / amax) * 100)) + '%"></div>'
+            : "") +
+          (c.g > 0
+            ? '<div class="en-seg grid" style="height:' +
+              Math.max(2, Math.round((c.g / amax) * 100)) + '%"></div>'
+            : "") +
+          "</div>"
+        );
+      })
+      .join("") +
+    "</div>";
+  // X-Achse: erst/letzter Tag immer, sonst ~alle 5. Tage (TT.MM)
+  const step = Math.max(1, Math.ceil(n / 6));
+  const xaxis =
+    '<div class="en-xaxis"><div class="en-xcells">' +
+    cells
+      .map((c, i) => {
+        if (i % step !== 0 && i !== n - 1) return "<span></span>";
+        const dt = new Date(c.key + "T00:00:00");
+        const t = pad(dt.getDate()) + "." + pad(dt.getMonth() + 1);
+        const align = i === 0 ? "left" : i === n - 1 ? "right" : "center";
+        return '<span style="text-align:' + align + '">' + t + "</span>";
+      })
+      .join("") +
+    "</div></div>";
+  el.innerHTML =
+    '<div class="en-yunit">kWh</div>' +
+    '<div class="en-plot">' + yaxis + chart + "</div>" +
+    xaxis + legend;
   if (noteEl) {
-    noteEl.textContent = d.scope === "all"
+    const scope = d.scope === "all"
       ? "Alle Nutzer zusammen (Master-Ansicht)."
       : "Nur deine eigene Nutzung.";
+    noteEl.textContent = rows.length ? scope : "Kein Verbrauch. " + scope;
   }
 }
 function initActionBtn(btnId, url, label) {

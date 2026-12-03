@@ -112,6 +112,12 @@ class Metrics:
         self.tokens_total = Counter(
             "llama_proxy_tokens_total", "Tokens by kind (prompt|completion)"
         )
+        self.cache_misses_total = Counter(
+            "llama_proxy_cache_misses_total",
+            "Small-classified jobs whose server-side prefill actually reached "
+            "the large threshold (the server's KV cache did not hold the "
+            "expected prefix)",
+        )
         self.ttfb_seconds = Histogram(
             "llama_proxy_ttfb_seconds", "Time to first byte/token (s)",
             buckets=(0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600),
@@ -131,7 +137,7 @@ class Metrics:
         self._series: list = [
             self.state, self.idle_seconds, self.queue_size,
             self.jobs_active_small, self.jobs_active_large,
-            self.requests_total, self.tokens_total,
+            self.requests_total, self.tokens_total, self.cache_misses_total,
             self.ttfb_seconds, self.duration_seconds, self.boot_seconds,
             self.shutdowns_total, self.wake_failures_total,
         ]

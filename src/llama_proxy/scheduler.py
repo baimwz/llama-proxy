@@ -96,7 +96,12 @@ class Scheduler:
             effective = self._tracker.delta_for(job.prompt_text, total, self._counter)
         else:
             effective = total  # cold server / first turn / "total" mode -> full prefill
-        self._tracker.note(job.prompt_text, total)
+        # The conversation state is recorded when the prompt is actually sent
+        # to the server (_serve), not here: a note at enqueue time would let
+        # queued-away/failed/cancelled jobs poison the tracker, so the next
+        # turn would be classified by a prefix the server never cached -
+        # i.e. a hidden full prefill that then runs as a "small" job.
+        job.new_tokens_est = effective
         job.is_large = effective >= self._cfg.scheduler.large_threshold_tokens
         self._queue.add(job)
         log.info(
@@ -117,6 +122,19 @@ class Scheduler:
         """Start every queued job that the current concurrency policy allows."""
         started: list[Job] = []
         while True:
+            # Head-of-line fairness: when the top-priority queued job is a
+            # Large job and it cannot start yet, hold back new Small jobs.
+            # Without this, a steady trickle of small requests starves a big
+            # prefill indefinitely (it only ever sees active == 0 between
+            # two smalls - which a busy coding-agent day never provides).
+            head = self._queue.pending_head()
+            if (
+                self._cfg.scheduler.large_exclusive
+                and head is not None
+                and head.is_large
+                and not self._can_start(head)
+            ):
+                break
             job = self._queue.first_startable(self._can_start)
             if job is None:
                 break
@@ -136,6 +154,12 @@ class Scheduler:
             if self._cfg.scheduler.large_exclusive:
                 return len(active) == 0
             return not active_large
+        if active_large and self._cfg.scheduler.large_exclusive:
+            # large_exclusive means the large job runs ALONE. A small job may
+            # NOT start next to a running large: the small's own prefill
+            # chunks interleave with the large prefill (and with decoding)
+            # on the GPU and slow both down massively.
+            return False
         return active_small < self._cfg.scheduler.small_max_concurrent
 
     def busy(self) -> bool:
@@ -199,6 +223,15 @@ class Scheduler:
             await self._run_stream(job)
         else:
             data = await self._llm.forward(job)
+            # The server accepted and processed the prompt: only now may the
+            # delta tracker record it (see enqueue). Noting on failure would
+            # let jobs that never reached the server poison the tracker -
+            # the next turn would be classified by a prefix the server never
+            # cached, i.e. a hidden full prefill running as a "small" job.
+            self._tracker.note(
+                job.prompt_text,
+                job.prompt_tokens_est or self._counter.count(job.prompt_text),
+            )
             job.ttfb_at = time.time()
             job.result = data
 
@@ -213,6 +246,12 @@ class Scheduler:
             if upstream.status_code >= 400:
                 body = await upstream.aread()
                 raise LLMError(f"upstream {upstream.status_code}: {body[:300]!r}")
+            # The server accepted the prompt (see _serve) - record it for the
+            # delta tracker.
+            self._tracker.note(
+                job.prompt_text,
+                job.prompt_tokens_est or self._counter.count(job.prompt_text),
+            )
             async for chunk in upstream.aiter_bytes():
                 acc.feed(chunk)
                 if job.ttfb_at is None:
@@ -270,6 +309,22 @@ class Scheduler:
             p_tok = job.prompt_tokens_actual or 0
             c_tok = job.completion_tokens_actual or 0
             cached_tok = job.cached_tokens_actual or 0
+            # Cache-miss detection: a "small"-classified job whose server-side
+            # prefill actually reached the large threshold means the delta
+            # estimate missed the server's real KV state (evicted slot,
+            # context shift, restart). These jobs ran concurrently and are a
+            # main source of "everything crawls" episodes.
+            if (
+                not job.is_large
+                and job.cached_tokens_actual is not None
+                and (p_tok - cached_tok) >= self._cfg.scheduler.large_threshold_tokens
+            ):
+                self._metrics.cache_misses_total.inc()
+                log.warning(
+                    "job %s cache miss: classified small (est. %s new tokens) "
+                    "but the server prefilled %d of %d prompt tokens",
+                    job.id, job.new_tokens_est, p_tok - cached_tok, p_tok,
+                )
             m.tokens_total.inc(kind="prompt", amount=float(p_tok), user=job.user)
             m.tokens_total.inc(kind="completion", amount=float(c_tok), user=job.user)
             if cached_tok:

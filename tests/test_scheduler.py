@@ -174,11 +174,114 @@ async def test_delta_classification_large_then_small():
     p1 = "a" * 900            # 300 tokens -> large
     p2 = p1 + "b" * 30        # +10 tokens -> small (delta)
     j1 = mkjob(p1)
-    j2 = mkjob(p2)
     sched.enqueue(j1)
-    sched.enqueue(j2)
     assert j1.is_large is True
+    sched.dispatch_once()
+    await wait_idle(queue)  # j1 reached the server -> the tracker noted it
+    j2 = mkjob(p2)
+    sched.enqueue(j2)
     assert j2.is_large is False
+
+
+async def test_small_blocked_while_large_running():
+    """large_exclusive: a small job must NOT start next to a running large.
+
+    Regression: _can_start only checked small_max_concurrent for small jobs,
+    so a small job (own prefill + decoding) started next to a huge prefill
+    and both slowed each other down massively on the GPU.
+    """
+    sched, queue, _ = make(
+        scheduler={"large_threshold_tokens": 10, "large_exclusive": True, "small_max_concurrent": 2}
+    )
+    large = mkjob("y" * 200)
+    sched.enqueue(large)
+    sched.dispatch_once()
+    await asyncio.sleep(0.05)  # let the spawned task set state=running
+    assert queue.get(large.id).state is JobState.RUNNING
+    small = mkjob("x" * 20)
+    sched.enqueue(small)
+    assert sched.dispatch_once() == []  # nothing may start next to the large
+    await wait_idle(queue)
+    started = sched.dispatch_once()
+    assert [j.id for j in started] == [small.id]
+    await wait_idle(queue)
+
+
+async def test_queued_large_not_starved_by_small_stream():
+    """A queued large job must not wait forever behind a trickle of smalls."""
+    sched, queue, _ = make(
+        scheduler={"large_threshold_tokens": 10, "large_exclusive": True, "small_max_concurrent": 1}
+    )
+    small0 = mkjob("s" * 20)
+    sched.enqueue(small0)
+    sched.dispatch_once()  # small0 running
+    large = mkjob("y" * 200)
+    sched.enqueue(large)  # queued behind the running small
+    for i in range(3):
+        sched.enqueue(mkjob(f"n{i}" * 10))  # later, same priority -> behind large
+        assert sched.dispatch_once() == []  # drain: large waits at the head
+        assert queue.get(large.id).state is JobState.QUEUED
+    await wait_idle(queue)  # small0 finishes
+    started = sched.dispatch_once()
+    assert [j.id for j in started] == [large.id]
+    await wait_idle(queue)
+    # after the large finished, the queued smalls run (one at a time)
+    started = sched.dispatch_once()
+    assert len(started) == 1 and not started[0].is_large
+    await wait_idle(queue)
+
+
+async def test_failed_job_does_not_poison_delta_tracker():
+    """The tracker notes prompts when they reach the server, not at enqueue.
+
+    A job that never reached the server (failed/cancelled while queued) must
+    not make the next turn look like a small delta - otherwise a hidden full
+    prefill runs as a "small" job, concurrently with everything else.
+    """
+    sched, queue, _ = make(scheduler={"large_threshold_tokens": 100})
+
+    class BrokenLLM(StubLLM):
+        async def forward(self, job: Job) -> dict:
+            raise RuntimeError("boom")
+
+    sched._llm = BrokenLLM()
+    j1 = mkjob("a" * 900)
+    sched.enqueue(j1)
+    sched.dispatch_once()
+    await wait_idle(queue)
+    assert j1.state is JobState.FAILED
+    # the server never cached p1 -> the follow-up is a full prefill (large)
+    j2 = mkjob("a" * 900 + "b" * 30)
+    sched.enqueue(j2)
+    assert j2.is_large is True
+
+
+async def test_cache_miss_warning_recorded():
+    """A small-classified job that actually prefilled >= threshold is counted."""
+    sched, queue, _ = make(scheduler={"large_threshold_tokens": 100})
+
+    class MissLLM(StubLLM):
+        async def forward(self, job: Job) -> dict:
+            await asyncio.sleep(0.01)
+            job.prompt_tokens_actual = 200
+            job.completion_tokens_actual = 5
+            job.cached_tokens_actual = 5   # server had (almost) nothing cached
+            return {"choices": []}
+
+    sched._llm = MissLLM()
+    # seed the tracker as if the server held this prompt (simulated via a
+    # successful prior job of the same conversation)
+    seed = mkjob("a" * 900)
+    sched.enqueue(seed)
+    sched.dispatch_once()
+    await wait_idle(queue)
+    j = mkjob("a" * 900 + "b" * 30)  # delta would be ~10 tokens -> small
+    sched.enqueue(j)
+    assert j.is_large is False
+    sched.dispatch_once()
+    await wait_idle(queue)
+    assert j.state is JobState.DONE
+    assert sched._metrics.cache_misses_total._values == {(): 1.0}
 
 
 async def test_cold_server_counts_full_prompt():

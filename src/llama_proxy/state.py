@@ -39,6 +39,9 @@ class Job:
     priority: int = 0
     is_stream: bool = False
     prompt_tokens_est: int = 0
+    # Estimated "new" tokens (what still has to be prefilled) from the delta
+    # classifier; None when classification ran in "total" mode.
+    new_tokens_est: int | None = None
     is_large: bool = False
     state: JobState = JobState.QUEUED
     created_at: float = field(default_factory=time.time)
@@ -173,6 +176,16 @@ class JobQueue:
         jobs.sort(key=lambda j: (-j.priority, j.created_at, j._seq))
         return jobs
 
+    def pending_head(self) -> Job | None:
+        """The job a dispatcher would consider first (heap order), or None.
+
+        Lazily drops finished jobs from the heap the same way
+        ``first_startable`` does.
+        """
+        while self._heap and self._heap[0][3].state is not JobState.QUEUED:
+            heapq.heappop(self._heap)
+        return self._heap[0][3] if self._heap else None
+
     def active(self) -> list[Job]:
         return [self._by_id[jid] for jid in self._in_flight if jid in self._by_id]
 
@@ -194,6 +207,7 @@ class JobQueue:
             "state": job.state.value,
             "is_large": job.is_large,
             "prompt_tokens_est": job.prompt_tokens_est,
+            "new_tokens_est": job.new_tokens_est,
             "created_at": job.created_at,
             "started_at": job.started_at,
             "finished_at": job.finished_at,

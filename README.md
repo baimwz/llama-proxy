@@ -67,6 +67,10 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
   12 h load graph, my usage) and `/admin` (all users, key list – master key);
   usage accounting per day with Prefill/Generation split, per-user idle time
   and energy estimate (Wh, flushed to one JSON file every 60 s)
+- **llama-server log tail (opt-in, `[logs]`)** – the proxy polls the
+  llama.cpp journal via SSH (gaps/duplicate-free via journald cursors),
+  shows the tail on the admin page and stores everything locally
+  (`data/llama-server.log`, size-rotated) for troubleshooting
 - **Auth & multi-user (phase 2)**
   - per-user API keys (Bearer), stored only as salted SHA-256 hashes – the
     plaintext key is shown exactly once, at creation
@@ -119,6 +123,7 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
 | DELETE | `/admin/keys/{name}`| **master key** – remove a user                   |
 | GET    | `/admin/usage`      | **master key** – per-user totals (`?days=N`)     |
 | POST   | `/admin/maintenance`| **master key** – enable/disable maintenance mode (`{"enabled": bool}`) |
+| GET    | `/admin/llama-logs` | **master key** – tail of the llama.cpp server console log (JSON; `?n=300`) |
 | GET    | `/pv/status`        | current 05:00→05:00 window, quota, SoC, 3-day surplus plan per user, monthly costs; bookkeeping (costs/payments/open balance): master only; identity required, 503 when `[pv]` is disabled |
 | GET    | `/pv/forecast`      | hourly PV Wh series, `?hours=N` (default 48, max 168); identity required |
 | GET    | `/pv/energy`        | Solar/grid split per day, `?days=N` (default 30, 7..90); own days, master: all users |
@@ -256,6 +261,48 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   router on another VLAN, configure the router to forward the magic packet.
 - **Tailscale** on both machines (optional but recommended) for stable MagicDNS
   names and remote access.
+
+### Optional: llama-server console log for the admin page
+
+The llama.cpp server writes its console output to the journal of its container.
+The proxy can poll that journal over SSH and (a) show the tail on the admin
+page and (b) store everything locally for troubleshooting (no gaps and no
+duplicates: the poll resumes from the last journald cursor; if the cursor
+becomes invalid — journal vacuumed, container rebuilt — it falls back to a
+fresh tail). Off by default (`[logs] enabled = false`).
+
+**One-time setup on the Proxmox host** (the SSH user `llama` may currently
+only run `poweroff`; the log fetch needs exactly one more allowed command):
+
+```bash
+# 1) helper script on the host (adjust UNIT and the LXC id if needed)
+cat > /usr/local/bin/llama-server-journal <<'EOF'
+#!/bin/sh
+# llama-proxy: read-only llama.cpp journal fetch (allowed via sudoers)
+UNIT=llama-server.service
+exec pct exec 100 journalctl -u "$UNIT" --no-pager "$@"
+EOF
+chmod 755 /usr/local/bin/llama-server-journal
+
+# 2) allow it for the llama user (/etc/sudoers.d/llama-proxy):
+#    llama ALL=(root) NOPASSWD: /usr/sbin/poweroff, /usr/local/bin/llama-server-journal
+visudo -cf /etc/sudoers.d/llama-proxy     # check syntax before deploying
+```
+
+**Proxy side** (`config.toml`):
+
+```toml
+[logs]
+enabled = true
+# SSH-Ziel = [power] ssh_host / ssh_user / ssh_key_path (same access as poweroff)
+# fetch_interval_s = 20, tail_first_lines = 400, max_lines_memory = 2000,
+# max_file_mib = 20, file = "" (= <usage.data_dir>/llama-server.log)
+```
+
+The admin page then shows a „llama-server Log“ card (lines, last fetch time,
+errors); the full stream lands in `<data_dir>/llama-server.log` (rotated, one
+backup kept). While the server is off, polling pauses; after a wake the boot
+lines are picked up automatically (they happened after the last cursor).
 
 ### Optional: LLM host internet through the Pi (gateway mode)
 
@@ -561,6 +608,10 @@ Key settings:
 | `scheduler.large_exclusive` | true | Large blocks everything |
 | `scheduler.classification` | delta | `delta` or `total` |
 | `usage.flush_interval_s` | 60 | usage file flush period |
+| `logs.enabled` | **false** | poll the llama.cpp journal via SSH (see the setup section above) |
+| `logs.fetch_interval_s` | 20 | SSH poll interval (only while the server is on/waking) |
+| `logs.max_lines_memory` / `max_file_mib` | 2000 / 20 | ring buffer for the admin UI / local file rotation |
+| `logs.file` | `<data_dir>/llama-server.log` | local troubleshooting log |
 | `users.default_priority` | 3 | default priority for new keys (0–10) |
 | `users.default_max_priority` | 10 | `X-Priority` ceiling for new keys |
 | `users.default_requests_per_hour` | 0 | per-hour limit for new keys (0 = unlimited) |

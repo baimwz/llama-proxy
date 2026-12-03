@@ -68,6 +68,22 @@ conv_state_max = 128            # LRU cap for conversation states
 data_dir = "./data"             # only periodic usage flushes land here
 flush_interval_s = 60
 
+[logs]
+# llama.cpp-Server-Konsolenlog (journald des Containers), per SSH abgeholt.
+# Der Admin-Bereich zeigt den Log-Tail an; alles wird zusätzlich lokal nach
+# <data_dir>/llama-server.log geschrieben (rotiert bei max_file_mib).
+# BENÖTIGT auf dem Proxmox-Host: Helper-Skript + sudoers-Zeile —
+# siehe README-Abschnitt „llama-server-Log abholen“.
+enabled = false
+fetch_interval_s = 20           # SSH-Poll-Intervall (Server an/wachend)
+tail_first_lines = 400          # erster Abruf ohne Cursor: letzte N Zeilen
+max_lines_memory = 2000         # RAM-Ringpuffer für die Admin-Seite
+max_file_mib = 20               # Rotation der lokalen Log-Datei
+# file = "/var/lib/llama-proxy/llama-server.log"   # leer = <data_dir>/llama-server.log
+# SSH-Ziel = [power] ssh_host / ssh_user / ssh_key_path (gleicher Zugang wie poweroff).
+# remote_command = "sudo -n /usr/local/bin/llama-server-journal"   # Helper auf dem Host
+# ssh_timeout_s = 30
+
 [users]
 # Defaults for newly created user keys (llama-proxy keys add ... / POST /admin/keys).
 # 0 = unlimited. Existing keys keep their own values.

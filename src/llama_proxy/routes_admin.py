@@ -179,6 +179,29 @@ async def usage_view(request: web.Request) -> web.Response:
     )
 
 
+async def llama_logs(request: web.Request) -> web.Response:
+    """Tail of the llama.cpp server console log (journald via SSH poll)."""
+    if not _master(request):
+        return err("master API key required", 403)
+    fetcher = request.app.get("llama_logs")
+    if fetcher is None:
+        return web.json_response(
+            {
+                "enabled": False,
+                "message": "llama-server Log-Abruf ist deaktiviert "
+                "([logs] enabled = false in der Proxy-Config).",
+            }
+        )
+    try:
+        n = int(request.query.get("n", "300"))
+    except ValueError:
+        n = 300
+    n = max(1, min(n, 5000))
+    return web.json_response(
+        {"enabled": True, "lines": fetcher.recent(n), "state": fetcher.status()}
+    )
+
+
 def setup(app: web.Application) -> None:
     app.router.add_post("/admin/keys", keys_create)
     app.router.add_get("/admin/keys", keys_list)
@@ -187,3 +210,4 @@ def setup(app: web.Application) -> None:
     app.router.add_get("/admin/usage", usage_view)
     app.router.add_post("/admin/wake", wake_server)
     app.router.add_post("/admin/maintenance", maintenance_set)
+    app.router.add_get("/admin/llama-logs", llama_logs)

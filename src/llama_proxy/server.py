@@ -13,10 +13,11 @@ from .billing import CostLedger, PaymentBook, QuotaService
 from .config import Config
 from .conversation import ConversationTracker
 from .keys import KeyStore
+from .llama_logs import LlamaLogFetcher
 from .llmclient import LLMClient
 from .load import RecentLoad
 from .metrics import Metrics
-from .power import PowerManager
+from .power import PowerManager, ProxyState
 from .pv import PVService, SoCSource
 from .ratelimit import RateLimiter
 from .routes_admin import setup as setup_admin
@@ -73,6 +74,21 @@ def create_app(cfg: Config) -> web.Application:
 
     app["limiter"] = RateLimiter()
     app["auth"] = Auth(app["keys"], app["limiter"], app["usage"])
+    # llama.cpp server console log (opt-in via [logs] enabled = true): polled
+    # via SSH from the Proxmox host, shown in the admin UI, written to a file
+    if cfg.logs.enabled:
+        if not (cfg.power.ssh_host and cfg.power.ssh_user and cfg.power.ssh_key_path):
+            log.warning(
+                "[logs] enabled, but [power] ssh_host/ssh_user/ssh_key_path are "
+                "missing - llama-server log poll disabled"
+            )
+        else:
+            fetcher = LlamaLogFetcher(cfg)
+            fetcher.set_gate(
+                lambda: app["power"].state
+                in (ProxyState.READY, ProxyState.WAKING, ProxyState.SHUTTING)
+            )
+            app["llama_logs"] = fetcher
     app["scheduler"] = Scheduler(
         cfg, app["queue"], app["llm"], app["power"], app["tracker"],
         app["counter"], app["usage"], app["load"], metrics,
@@ -125,6 +141,10 @@ def create_app(cfg: Config) -> web.Application:
                 asyncio.create_task(app["quota"].quota_loop(), name="quota-rollover"),
                 asyncio.create_task(app["ledger"].flush_loop(), name="cost-flush"),
             ]
+        if app.get("llama_logs") is not None:
+            tasks.append(
+                asyncio.create_task(app["llama_logs"].run(), name="llama-logs")
+            )
         app["tasks"] = tasks
 
     async def on_cleanup(_app: web.Application) -> None:
@@ -136,6 +156,8 @@ def create_app(cfg: Config) -> web.Application:
         if app.get("pv") is not None:
             await app["pv"].aclose()
             await app["soc"].aclose()
+        if app.get("llama_logs") is not None:
+            await app["llama_logs"].aclose()
         await app["power"].aclose()
         await app["llm"].close()
 

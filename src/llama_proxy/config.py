@@ -84,6 +84,30 @@ class UsageConfig:
 
 
 @dataclass
+class LogsConfig:
+    """llama.cpp server console log (journald), fetched via SSH.
+
+    The proxy polls the journal of the llama-server container over the
+    existing SSH access (``[power] ssh_host/ssh_user/ssh_key_path``) using a
+    small sudo-allowed helper script on the Proxmox host (see README
+    "llama-server-Log abholen"). Fetched lines are shown in the admin web UI
+    and appended to a local file for troubleshooting.
+    """
+
+    enabled: bool = False
+    fetch_interval_s: float = 20.0
+    tail_first_lines: int = 400    # first fetch (no cursor yet): last N lines
+    max_lines_memory: int = 2000   # RAM ring buffer for the admin web UI
+    max_file_mib: float = 20.0     # rotate the local log file at this size
+    file: str = ""                 # empty = <usage.data_dir>/llama-server.log
+    # remote command run via SSH; on the host a small wrapper script that
+    # execs `pct exec 100 journalctl -u <unit> ...` (see README). Its extra
+    # arguments come from the proxy (--after-cursor / -n / --show-cursor).
+    remote_command: str = "sudo -n /usr/local/bin/llama-server-journal"
+    ssh_timeout_s: float = 30.0
+
+
+@dataclass
 class UsersConfig:
     """Phase 2 defaults for newly created user keys (0 = unlimited)."""
 
@@ -166,6 +190,7 @@ class Config:
     power: PowerConfig
     scheduler: SchedulerConfig
     usage: UsageConfig
+    logs: LogsConfig
     users: UsersConfig
     tokenizer: TokenizerConfig
     pv: PvConfig
@@ -178,6 +203,7 @@ class Config:
             PowerConfig(),
             SchedulerConfig(),
             UsageConfig(),
+            LogsConfig(),
             UsersConfig(),
             TokenizerConfig(),
             PvConfig(),
@@ -205,6 +231,7 @@ class Config:
             "power": cfg.power,
             "scheduler": cfg.scheduler,
             "usage": cfg.usage,
+            "logs": cfg.logs,
             "users": cfg.users,
             "tokenizer": cfg.tokenizer,
             "pv": cfg.pv,
@@ -258,6 +285,19 @@ class Config:
             raise ConfigError("users.default_tokens_per_day must be >= 0")
         if self.llm.boot_timeout_s <= 0:
             raise ConfigError("llm.boot_timeout_s must be > 0")
+        if self.logs.enabled:
+            if self.logs.fetch_interval_s < 5:
+                raise ConfigError("logs.fetch_interval_s must be >= 5")
+            if self.logs.tail_first_lines < 1:
+                raise ConfigError("logs.tail_first_lines must be >= 1")
+            if self.logs.max_lines_memory < 10:
+                raise ConfigError("logs.max_lines_memory must be >= 10")
+            if self.logs.max_file_mib < 1:
+                raise ConfigError("logs.max_file_mib must be >= 1")
+            if self.logs.ssh_timeout_s < 5:
+                raise ConfigError("logs.ssh_timeout_s must be >= 5")
+            if self.logs.file and Path(self.logs.file).is_dir():
+                raise ConfigError("logs.file must be a file path, not a directory")
         if self.power.wol_mac:
             cleaned = self.power.wol_mac.replace(":", "").replace("-", "")
             if len(cleaned) != 12:

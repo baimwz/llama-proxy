@@ -1254,6 +1254,33 @@ function setLoginVisible(v) {
   $("dist-card").hidden = v;
 }
 
+// llama-server Log (Admin): tail of the llama.cpp journald, polled by the
+// proxy via SSH (setup: README "llama-server-Log abholen"). Hidden while the
+// poll is disabled in the config.
+async function refreshLlamaLogs(key) {
+  const card = document.getElementById("log-card");
+  if (!card) return;
+  const r = await api("/admin/llama-logs?n=300", key);
+  if (!r.ok) { card.style.display = "none"; return; }
+  const d = await r.json();
+  card.style.display = d.enabled ? "" : "none";
+  if (!d.enabled) return;
+  const st = d.state || {};
+  const meta = document.getElementById("log-meta");
+  const t = st.last_fetch_at
+    ? new Date(st.last_fetch_at * 1000).toLocaleTimeString("de-DE") : "–";
+  let m = "Abruf " + t + " · " + d.lines.length + " Zeilen"
+    + " · gesamt " + (st.lines_total || 0);
+  if (st.last_error) m += " · FEHLER: " + st.last_error;
+  meta.textContent = m;
+  meta.className = st.last_error ? "error" : "muted";
+  const el = document.getElementById("log-view");
+  // autoscroll nur, wenn der Leser schon unten ist (nicht mitten im Lesen yanken)
+  const stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+  el.textContent = d.lines.join("\\n");
+  if (stick) el.scrollTop = el.scrollHeight;
+}
+
 async function refresh() {
   const key = localStorage.getItem(KEY_SLOT);
   let ok = false;
@@ -1271,6 +1298,7 @@ async function refresh() {
     setLoginVisible(false);
     $("admin-error").textContent = "";
   }
+  await refreshLlamaLogs(key);
   await refreshShared(key);
 }
 
@@ -1586,6 +1614,22 @@ _ADMIN_HTML = """<!doctype html>
       <p class="muted" style="margin:.6rem 0 0">
         Verwaltung über die Admin-API: <code>POST /admin/keys</code>,
         <code>PATCH/DELETE /admin/keys/&lt;name&gt;</code> (Master-Key).
+      </p>
+    </section>
+
+    <section class="card" id="log-card" style="display:none">
+      <h2>llama-server Log
+        <span id="log-meta" class="muted"
+          style="float:right;font-size:.8rem;font-weight:400"></span>
+      </h2>
+      <pre id="log-view" style="max-height:420px;overflow:auto;font-size:.78rem;line-height:1.35;
+        padding:.7rem;background:rgba(0,0,0,.25);border:1px solid var(--line);border-radius:8px;
+        white-space:pre-wrap;word-break:break-word"></pre>
+      <p class="muted" style="margin:.6rem 0 0">
+        Konsolenausgabe des llama.cpp-Servers (journald des Containers), vom Proxy
+        über SSH abgeholt — lückenlos per journald-Cursor, ohne Duplikate. Lokal
+        weggespeichert im data-Verzeichnis (<code>llama-server.log</code>, rotiert).
+        Einrichtung: README „llama-server-Log abholen“.
       </p>
     </section>
   </div>

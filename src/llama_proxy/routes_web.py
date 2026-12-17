@@ -6,19 +6,24 @@ Identity model (final, per source IP + key):
   * no key, source IP within ``proxy.lan_prefix`` -> ``proxy.lan_fallback_user``
   * otherwise (e.g. tailnet via ``tailscale serve``) -> no identity; the
     browser stores a key in localStorage and presents it on the next request
+  * an access-link token (``lpl-…``, see access_links.py) is accepted here,
+    i.e. for the web endpoints only - never for ``/v1/*`` or ``/admin/*``
 
 The HTML pages are static, self-contained (no framework, no CDN). All data
 is fetched client-side from the JSON endpoints in this module.
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 from aiohttp import web
 
+from .access_links import is_access_token
 from .auth import Auth, Identity, token_from_header
 from .config import Config
 from .power import ProxyState
 from .routes_openai import err
-from .timeutil import now_local
+from .timeutil import TZ, now_local
 
 _KEY_HEADER = "Authorization"
 
@@ -34,6 +39,11 @@ def resolve_web_identity(
     in with a browser-stored key. An *invalid* key never falls back to the
     LAN identity (fail closed).
     """
+    if token and is_access_token(token):
+        # access link: web-only identity; fail closed when switched off
+        if not cfg.proxy.access_links:
+            return None
+        return auth.resolve_access_link(token)
     if token:
         ident = auth.resolve_token(token, cfg.proxy.master_api_key)
         if ident is None:
@@ -43,6 +53,45 @@ def resolve_web_identity(
     if prefix and remote and remote.startswith(prefix):
         return Identity(name=cfg.proxy.lan_fallback_user)
     return None
+
+
+def login_error(cfg: Config, token: str) -> web.Response:
+    """401 for the web endpoints - with a precise hint for access links."""
+    if token and is_access_token(token):
+        if not cfg.proxy.access_links:
+            message = (
+                "Zugangslinks sind auf diesem Proxy ausgeschaltet – "
+                "bitte mit deinem API-Key anmelden"
+            )
+        else:
+            message = (
+                "Der Zugangslink ist ungültig, abgelaufen oder widerrufen – "
+                "bitte mit deinem API-Key anmelden"
+            )
+        return err(message, 401, login_required=True, access_link_invalid=True)
+    return err(
+        "kein Key – bitte anmelden (Key wird lokal im Browser gespeichert) "
+        "oder aus dem LAN abrufen",
+        401,
+        login_required=True,
+    )
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, TZ).isoformat(timespec="minutes")
+
+
+def _can_create_link(cfg: Config, ident: Identity) -> bool:
+    """Only a real user key may mint links: not master, not the LAN
+    fallback (no key), not a session that itself came from a link."""
+    return (
+        cfg.proxy.access_links
+        and ident.key is not None
+        and not ident.master
+        and not ident.via_link
+    )
 
 
 def _clamp_days(request: web.Request, default: int = 30) -> int:
@@ -90,12 +139,7 @@ async def usage_me(request: web.Request) -> web.Response:
     token = token_from_header(request.headers.get(_KEY_HEADER, ""))
     ident = resolve_web_identity(app["auth"], cfg, token, request.remote)
     if ident is None:
-        return err(
-            "kein Key – bitte anmelden (Key wird lokal im Browser gespeichert) "
-            "oder aus dem LAN abrufen",
-            401,
-            login_required=True,
-        )
+        return login_error(cfg, token)
     days = _clamp_days(request)
     totals = app["usage"].totals(days=days)
     daily = app["usage"].daily(ident.name, days=days).get(ident.name, [])
@@ -109,6 +153,18 @@ async def usage_me(request: web.Request) -> web.Response:
             # today's server-on time split (idle/prefill/generation) for
             # the distribution bar; server-off time is not included
             "today": app["usage"].today_phase_seconds(ident.name),
+            "access_link": {
+                "enabled": cfg.proxy.access_links,
+                "can_create": _can_create_link(cfg, ident),
+                "via_link": ident.via_link,
+                "expires_at": _iso(ident.link_expires_at),
+                "ttl_days": cfg.proxy.access_link_ttl_days,
+                "active": (
+                    len(app["access_links"].active(ident.name))
+                    if ident.key is not None and not ident.master
+                    else 0
+                ),
+            },
         }
     )
 
@@ -241,12 +297,7 @@ async def stop_server(request: web.Request) -> web.Response:
     token = token_from_header(request.headers.get(_KEY_HEADER, ""))
     ident = resolve_web_identity(app["auth"], app["cfg"], token, request.remote)
     if ident is None:
-        return err(
-            "kein Key – bitte anmelden (Key wird lokal im Browser gespeichert) "
-            "oder aus dem LAN abrufen",
-            401,
-            login_required=True,
-        )
+        return login_error(app["cfg"], token)
     if power.maintenance:
         return web.json_response(
             {
@@ -288,6 +339,64 @@ async def stop_server(request: web.Request) -> web.Response:
     )
 
 
+async def access_link_create(request: web.Request) -> web.Response:
+    """POST: create an access link token for the caller ("🔗 Zugangslink").
+
+    Requires the caller's own user key in the Authorization header (no LAN
+    fallback - so no CSRF via the source IP -, no master key, no link
+    session). The token is returned exactly once; the browser builds the
+    link ``<page>/#a=<token>`` itself (the proxy does not know the public
+    host behind ``tailscale serve``).
+    """
+    app = request.app
+    cfg = app["cfg"]
+    token = token_from_header(request.headers.get(_KEY_HEADER, ""))
+    if not cfg.proxy.access_links:
+        return err("Zugangslinks sind auf diesem Proxy ausgeschaltet", 403)
+    ident = resolve_web_identity(app["auth"], cfg, token, request.remote)
+    if ident is None or not token:
+        return login_error(cfg, token)
+    if not _can_create_link(cfg, ident):
+        return err(
+            "Zugangslinks kann nur erzeugen, wer mit dem eigenen API-Key "
+            "angemeldet ist (nicht mit Master-Key, LAN-Zugang oder Zugangslink)",
+            403,
+        )
+    ttl_s = cfg.proxy.access_link_ttl_days * 86400
+    try:
+        record, link_token = app["access_links"].create(ident.name, ident.key.prefix, ttl_s)
+    except ValueError as exc:
+        return err(str(exc), 409)
+    resp = web.json_response(
+        {
+            "token": link_token,  # shown exactly once
+            "fragment": "#a=" + link_token,
+            "expires_at": _iso(record.expires_at),
+            "ttl_days": cfg.proxy.access_link_ttl_days,
+        },
+        status=201,
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+async def access_link_revoke(request: web.Request) -> web.Response:
+    """DELETE: revoke ALL access links of the caller (also from a link
+    session - that session ends with it)."""
+    app = request.app
+    cfg = app["cfg"]
+    token = token_from_header(request.headers.get(_KEY_HEADER, ""))
+    ident = resolve_web_identity(app["auth"], cfg, token, request.remote)
+    if ident is None or not token:
+        return login_error(cfg, token)
+    if ident.key is None or ident.master:
+        return err("nur für Nutzer mit eigenem API-Key", 403)
+    n = app["access_links"].revoke_user(ident.name)
+    return web.json_response(
+        {"revoked": n, "message": f"{n} Zugangslink(s) widerrufen"}
+    )
+
+
 async def personal_page(request: web.Request) -> web.Response:
     resp = web.Response(
         text=PERSONAL_HTML, content_type="text/html", charset="utf-8"
@@ -311,6 +420,8 @@ def setup(app: web.Application) -> None:
     app.router.add_post("/wake", wake_server)
     app.router.add_post("/reset-idle", reset_idle)
     app.router.add_post("/stop", stop_server)
+    app.router.add_post("/access-link", access_link_create)
+    app.router.add_delete("/access-link", access_link_revoke)
 
 
 # ---------------------------------------------------------------------------
@@ -347,8 +458,8 @@ tfoot td { font-weight: 700; border-top: 2px solid var(--line); border-bottom: n
 .k { color: var(--muted); margin-right: .5rem; }
 .row { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; }
 form { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .5rem; }
-input[type=password] { flex: 1 1 260px; padding: .55rem .7rem; font-size: .95rem;
-                       border: 1px solid var(--line); border-radius: 8px; }
+input[type=password], input[type=text] { flex: 1 1 260px; padding: .55rem .7rem;
+                       font-size: .95rem; border: 1px solid var(--line); border-radius: 8px; }
 button { padding: .55rem .9rem; font-size: .95rem; border-radius: 8px;
          border: 1px solid var(--accent); background: var(--accent); color: #fff;
          cursor: pointer; }
@@ -360,6 +471,17 @@ button.active { background: var(--warn); border-color: var(--warn); }
 select { padding: .4rem .5rem; border: 1px solid var(--line); border-radius: 8px;
          background: #fff; }
 code { background: #f2f4f7; padding: .05rem .35rem; border-radius: 5px; }
+dialog { max-width: 560px; width: calc(100% - 2rem); border: 1px solid var(--line);
+         border-radius: 10px; padding: 1rem 1.2rem; color: var(--ink); }
+dialog::backdrop { background: rgba(20, 28, 40, .45); }
+dialog .dialog-close { float: right; margin: 0 0 0 .5rem; }
+dialog ul { margin: .3rem 0; padding-left: 1.2rem; }
+dialog li { margin: .25rem 0; }
+.warnbox { background: #fdf3d8; border-radius: 8px; padding: .5rem .9rem; }
+.warnbox p { margin: .3rem 0; }
+.note-ok { border-color: #b7e2c6; background: #e5f6ec; }
+.note-bad { border-color: #f3c3bf; background: #fdeceb; color: var(--bad); }
+#link-url { font-family: ui-monospace, monospace; font-size: .85rem; }
 footer { max-width: 880px; margin: 0 auto; padding: 0 1rem 2rem;
          color: var(--muted); font-size: .8rem; }
 details { margin: .3rem 0; }
@@ -1004,10 +1126,13 @@ async function refresh() {
   const key = localStorage.getItem(KEY_SLOT);
   const r = await api("/usage/me?days=" + days, key);
   if (r.ok) {
-    renderUsage(await r.json());
+    const d = await r.json();
+    renderUsage(d);
+    renderAccessLink(d.access_link);
     setLoginVisible(false);
     $("login-error").textContent = "";
   } else {
+    renderAccessLink(null);
     setLoginVisible(true);
     let msg = "Anmeldung erforderlich.";
     try {
@@ -1034,9 +1159,159 @@ $("days-select").addEventListener("change", (e) => {
   days = Number(e.target.value);
   refresh();
 });
+
+// --- access link ("🔗 Zugangslink"): <page>#a=<token> ----------------------
+// The token is a web-only login (not the API key); the head script has
+// already taken it out of the address bar.
+function fmtDateTime(iso) {
+  if (!iso) return "";
+  return new Date(iso).toLocaleString("de-DE", {dateStyle: "medium", timeStyle: "short"});
+}
+function showLinkNote(ok, text) {
+  const n = $("link-note");
+  n.className = "card " + (ok ? "note-ok" : "note-bad");
+  n.textContent = text;
+  n.hidden = false;
+}
+function renderAccessLink(a) {
+  const card = $("link-card");
+  if (!a || !a.enabled || !(a.can_create || a.via_link)) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  $("link-create-btn").hidden = !a.can_create;
+  $("link-logout-btn").hidden = !a.via_link;
+  $("link-ttl").textContent = a.ttl_days;
+  let status;
+  if (a.via_link) {
+    status = "Du bist über einen Zugangslink angemeldet (gültig bis " +
+      fmtDateTime(a.expires_at) + "). „Abmelden“ vergisst ihn in diesem Browser.";
+  } else {
+    status = "Ein Link, der diesen Browser ohne API-Key anmeldet – z. B. auf dem Handy. " +
+      "Gilt " + a.ttl_days + " Tage, nur für diese Seite.";
+  }
+  if (a.active) status += " Aktive Zugangslinks: " + a.active + ".";
+  $("link-status").textContent = status;
+}
+async function useAccessLink(token) {
+  const r = await api("/usage/me?days=" + days, token);
+  if (r.ok) {
+    const d = await r.json();
+    localStorage.setItem(KEY_SLOT, token);
+    const exp = d.access_link && d.access_link.expires_at;
+    showLinkNote(true, "🔗 Mit einem Zugangslink angemeldet. Er ist jetzt in diesem " +
+      "Browser gespeichert" + (exp ? " (gültig bis " + fmtDateTime(exp) + ")" : "") +
+      " – „Abmelden“ vergisst ihn.");
+  } else {
+    // keep whatever was stored before; just say why the link did not work
+    let msg = "Der Zugangslink ist ungültig, abgelaufen oder widerrufen.";
+    try {
+      const b = await r.json();
+      if (b && b.error && b.error.message) msg = b.error.message;
+    } catch (e) { /* keep default */ }
+    showLinkNote(false, "🔗 " + msg);
+  }
+}
+function linkFromHash() {
+  const m = /(?:^|[#&])a=([^&]*)/.exec(location.hash);
+  if (!m) return "";
+  try { history.replaceState(history.state, "", location.pathname + location.search); }
+  catch (e) { location.hash = ""; }
+  try { return decodeURIComponent(m[1]); } catch (e) { return ""; }
+}
+// a link pasted into a tab that already shows the page only changes the hash
+window.addEventListener("hashchange", () => {
+  const token = linkFromHash();
+  if (token) useAccessLink(token).then(refresh);
+});
+
+const linkDialog = $("link-dialog");
+function resetLinkDialog() {
+  $("link-step1").hidden = false;
+  $("link-step2").hidden = true;
+  $("link-url").value = "";  // closing forgets the link
+  $("link-expiry").textContent = "";
+  $("link-error").textContent = "";
+  $("link-confirm-btn").disabled = false;
+}
+$("link-create-btn").addEventListener("click", () => {
+  resetLinkDialog();  // every opening shows the warning again
+  linkDialog.showModal();
+});
+linkDialog.addEventListener("close", resetLinkDialog);
+$("link-confirm-btn").addEventListener("click", async () => {
+  const btn = $("link-confirm-btn");
+  btn.disabled = true;
+  $("link-error").textContent = "";
+  const key = localStorage.getItem(KEY_SLOT);
+  try {
+    const r = await fetch("/access-link", {
+      method: "POST",
+      headers: key ? { Authorization: "Bearer " + key } : {},
+      cache: "no-store",
+    });
+    const b = await r.json().catch(() => null);
+    if (!r.ok || !b || !b.token) {
+      $("link-error").textContent = (b && b.error && b.error.message) ||
+        "Zugangslink konnte nicht erzeugt werden (HTTP " + r.status + ").";
+      btn.disabled = false;
+      return;
+    }
+    $("link-url").value = location.origin + location.pathname + "#a=" + b.token;
+    $("link-expiry").textContent = "Gültig bis " + fmtDateTime(b.expires_at) + ".";
+    $("link-step1").hidden = true;
+    $("link-step2").hidden = false;
+    $("link-url").select();
+    refresh();
+  } catch (e) {
+    $("link-error").textContent = "Netzwerkfehler – bitte erneut versuchen.";
+    btn.disabled = false;
+  }
+});
+$("link-copy-btn").addEventListener("click", async () => {
+  const input = $("link-url");
+  try {
+    await navigator.clipboard.writeText(input.value);
+  } catch (e) {
+    input.select();  // http (no secure context): fall back to execCommand
+    document.execCommand("copy");
+  }
+  $("link-copy-btn").textContent = "Kopiert";
+  setTimeout(() => { $("link-copy-btn").textContent = "Kopieren"; }, 1500);
+});
+$("link-revoke-btn").addEventListener("click", async () => {
+  if (!confirm("Alle deine Zugangslinks widerrufen? Browser, die damit " +
+               "angemeldet sind, werden abgemeldet.")) return;
+  const key = localStorage.getItem(KEY_SLOT);
+  const r = await fetch("/access-link", {
+    method: "DELETE",
+    headers: key ? { Authorization: "Bearer " + key } : {},
+    cache: "no-store",
+  });
+  const b = await r.json().catch(() => null);
+  const msg = (b && (b.message || (b.error && b.error.message))) || "HTTP " + r.status;
+  $("link-msg").textContent = msg;
+  if (r.ok && key && key.startsWith("lpl-")) {
+    // a link session has just revoked itself: forget it here as well
+    localStorage.removeItem(KEY_SLOT);
+    showLinkNote(true, "🔗 " + msg + " – du bist in diesem Browser abgemeldet.");
+  } else if (r.ok) {
+    $("link-note").hidden = true;
+  }
+  refresh();
+});
+$("link-logout-btn").addEventListener("click", () => {
+  localStorage.removeItem(KEY_SLOT);
+  $("link-note").hidden = true;
+  refresh();
+});
+
 initWake();
 initStop();
-refresh();
+const startToken = window.__accessLinkToken || "";
+window.__accessLinkToken = "";
+(startToken ? useAccessLink(startToken) : Promise.resolve()).then(refresh);
 setInterval(refresh, 15000);
 """
 
@@ -1046,6 +1321,17 @@ _PERSONAL_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>llama-proxy – meine Nutzung</title>
+<script>
+// Access link "#a=<token>": take it out of the address bar (and the history
+// entry) at once, before anything else runs; keep it only in memory.
+(function () {
+  var m = /(?:^|[#&])a=([^&]*)/.exec(location.hash);
+  if (!m) return;
+  try { window.__accessLinkToken = decodeURIComponent(m[1]); } catch (e) { /* bad % */ }
+  try { history.replaceState(history.state, "", location.pathname + location.search); }
+  catch (e) { location.hash = ""; }
+})();
+</script>
 <style>__CSS__</style>
 </head>
 <body>
@@ -1054,6 +1340,7 @@ _PERSONAL_HTML = """<!doctype html>
   <span id="user-badge" class="badge user"></span>
 </header>
 <main>
+  <p class="card" id="link-note" hidden></p>
   <section class="card" id="dist-card" hidden>
     <h2>Heute
       <span class="muted" style="font-size:.8rem;font-weight:400">· meine Server-an-Zeit</span>
@@ -1152,6 +1439,64 @@ _PERSONAL_HTML = """<!doctype html>
       (idle / prefill / generation in W) – später durch Messwerte ersetzt.
     </p>
   </section>
+
+  <section class="card" id="link-card" hidden>
+    <h2>Zugangslink</h2>
+    <p class="muted" id="link-status" style="margin:0"></p>
+    <p class="row" style="margin:.7rem 0 0">
+      <button type="button" id="link-create-btn" aria-haspopup="dialog">🔗 Zugangslink</button>
+      <button type="button" id="link-revoke-btn" class="secondary">
+        Alle meine Zugangslinks widerrufen</button>
+      <button type="button" id="link-logout-btn" class="secondary" hidden>Abmelden</button>
+      <span id="link-msg" class="muted"></span>
+    </p>
+  </section>
+
+  <dialog id="link-dialog" aria-labelledby="link-dialog-title">
+    <form method="dialog" class="dialog-close">
+      <button class="secondary" aria-label="Schließen">×</button>
+    </form>
+    <h2 id="link-dialog-title">Zugangslink erzeugen</h2>
+    <p>
+      Ein Zugangslink meldet einen Browser auf dieser Seite an, ohne dass du
+      deinen API-Key eintippen musst – praktisch fürs Handy. Das ist bequemer,
+      aber ein bisschen unsicherer.
+    </p>
+    <div class="warnbox">
+      <p><strong>Bitte bedenke:</strong></p>
+      <ul>
+        <li>Wer den Link hat, sieht deine Nutzung und kann in deinem Namen
+          „Server abschalten“ anmelden – auch wenn der Link weitergeleitet wird
+          oder in einem Gruppenchat landet.</li>
+        <li>Der Link bleibt in Chatverläufen, E-Mails, im Browserverlauf und in
+          Lesezeichen gespeichert.</li>
+        <li>Er gilt <span id="link-ttl">30</span> Tage – oder bis du ihn mit
+          „Alle meine Zugangslinks widerrufen“ zurücknimmst. Löschen oder Sperren
+          deines Keys macht ihn ebenfalls ungültig.</li>
+        <li>Er gilt nur für diese Seite – nicht für die API (<code>/v1/…</code>)
+          und nicht für die Admin-Seite. Dein API-Key steht nicht darin.</li>
+      </ul>
+    </div>
+    <p class="muted">
+      Gut zu wissen: Den Teil hinter <code>#</code> schickt der Browser nicht an
+      den Server (nicht in Server-Logs, nicht im Referer), und die Seite nimmt
+      ihn beim Öffnen sofort aus der Adresszeile.
+    </p>
+    <p>Sicherer bleibt: den Link nur an dich selbst schicken (z. B. aufs eigene
+      Handy) und nicht mehr gebrauchte Links widerrufen.</p>
+    <p id="link-step1">
+      <button type="button" id="link-confirm-btn">Verstanden – Link erzeugen</button>
+    </p>
+    <div id="link-step2" hidden>
+      <label for="link-url" class="k">Zugangslink (meldet an, solange er gilt)</label>
+      <div class="row" style="margin-top:.3rem">
+        <input type="text" id="link-url" readonly>
+        <button type="button" id="link-copy-btn">Kopieren</button>
+      </div>
+      <p class="muted" id="link-expiry"></p>
+    </div>
+    <p class="error" id="link-error"></p>
+  </dialog>
 
   <section class="card" id="login-card">
     <h2>Anmelden</h2>
@@ -1458,6 +1803,7 @@ _ADMIN_HTML = """<!doctype html>
   <a href="/" class="badge user">zurück</a>
 </header>
 <main>
+  <p class="card" id="link-note" hidden></p>
   <section class="card" id="dist-card" hidden>
     <h2>Heute
       <span class="muted" style="font-size:.8rem;font-weight:400">· alle Nutzer</span>

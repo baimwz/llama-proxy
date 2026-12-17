@@ -116,11 +116,14 @@ server, so the LLM server can **sleep when idle** and be **woken on demand**.
 | POST   | `/reset-idle`       | reset the idle timer (public)                    |
 | POST   | `/stop`             | request a shutdown – identity required, per-user consent (see sleep/wake) |
 | GET    | `/usage/me`         | my usage totals + daily rows (identity required) |
+| POST   | `/access-link`      | create an access link token for the personal page (own **user key** required; see "Access links") |
+| DELETE | `/access-link`      | revoke all of my access links (user key or access link) |
 | GET    | `/usage/recent`     | 12 h load buckets, `?window_s=…&bucket_s=…` (public) |
 | POST   | `/admin/keys`       | **master key** – create a user key (returns the plaintext once) |
 | GET    | `/admin/keys`       | **master key** – list all users                  |
 | PATCH  | `/admin/keys/{name}`| **master key** – update limits / priority / disable |
 | DELETE | `/admin/keys/{name}`| **master key** – remove a user                   |
+| DELETE | `/admin/access-links/{name}` | **master key** – revoke all access links of a user |
 | GET    | `/admin/usage`      | **master key** – per-user totals (`?days=N`)     |
 | POST   | `/admin/maintenance`| **master key** – enable/disable maintenance mode (`{"enabled": bool}`) |
 | GET    | `/admin/llama-logs` | **master key** – tail of the llama.cpp server console log (JSON; `?n=300`) |
@@ -148,6 +151,38 @@ identity (LAN convenience). Anything else – e.g. tailnet traffic via
 `localStorage`. An *invalid* key never falls back to the LAN identity
 (401), and `/stop` + `/usage/me` require an identity. The status and load
 data are identical for everyone (deliberately no per-user split in the graph).
+
+**Access links („🔗 Zugangslink"):** logged in with their own API key, a
+user can create a link `https://<proxy>/#a=<token>` on the personal page
+that logs another browser (e.g. the phone) in without typing the key.
+Modelled on the access links of the encrypted pages on
+[ifsmb.de](https://ifsmb.de/news/2026/11/25/vertraulicher-bericht/):
+
+- a dialog first explains the risk (anyone with the link is logged in, the
+  link stays in chats/history, validity, how to revoke) – only after
+  „Verstanden – Link erzeugen" is the link created and shown; every opening
+  asks again, closing forgets the link
+- the token sits in the URL **fragment** (`#a=…`), which browsers never send
+  to the server (not in access logs, not in `Referer`); an inline script in
+  `<head>` removes it from the address bar and the history entry before
+  anything else runs, checks it via `/usage/me` and only then stores it in
+  `localStorage` like a key. A wrong, expired or revoked link shows a hint
+  and keeps the previous login
+- the token (`lpl-<id>.<secret>`) is a **dedicated web-only credential**,
+  not the API key: accepted by `/usage/me`, `/stop`, `/pv/*`, `/access-link`
+  only – never by `/v1/*` or `/admin/*`. Stored as a salted SHA-256 hash in
+  `data/access_links.json` (git-ignored), checked with a constant-time
+  comparison, shown exactly once
+- expires after `proxy.access_link_ttl_days` (default 30), max. 10 active
+  links per user; revocable by the user („Alle meine Zugangslinks
+  widerrufen") and by the admin (`DELETE /admin/access-links/{name}`).
+  Bound to the issuing key: disabling the user rejects the links, removing
+  it deletes them, a re-created user with the same name does not revive them
+- only a session with a real user key can create links – not the master
+  key, not the LAN fallback (IP-based, so no CSRF), not a link session
+  (no endless renewal)
+- `proxy.access_links = false` switches the feature off: no button, no new
+  links, existing links are rejected with „Zugangslinks sind … ausgeschaltet"
 
 **Status badge** (both pages) – the badge shows the *operating* state:
 
@@ -480,6 +515,7 @@ nothing is broken. The only disk writes are:
 - `data/usage.json` – one small atomic write per flush interval (default 60 s)
 - `data/tokenizer.json` – one download on first start (~3 MB)
 - `data/maintenance.json` – only when the maintenance mode is toggled
+- `data/access_links.json` – only when an access link is created or revoked
 - `data/pv_series.json` + `data/costs.json` – only when `[pv]` is enabled
   (periodic atomic writes: PV series per refresh, cost ledger per flush)
 - the config file, only when you edit it
@@ -596,6 +632,7 @@ Key settings:
 | `proxy.master_api_key` | – | Bearer key for clients (SECRET) |
 | `proxy.idle_timeout_s` | 1200 | sleep after 20 min idle |
 | `proxy.lan_prefix` / `proxy.lan_fallback_user` | – / – | web identity fallback for keyless LAN requests (empty = disabled, everyone logs in) |
+| `proxy.access_links` / `proxy.access_link_ttl_days` | true / 30 | access links („🔗 Zugangslink") for the personal page; `false` = off, existing links rejected; lifetime 1–365 days |
 | `llm.base_url` | – | llama.cpp endpoint |
 | `llm.api_key` | – | llama.cpp service key (SECRET) |
 | `llm.boot_timeout_s` | 300 | max wake→ready wait |
@@ -653,8 +690,12 @@ Selected metrics: `llama_proxy_state`, `llama_proxy_queue_size`,
   disabling or removing the key, or by deleting/rotating the file + salt.
 - Secrets live in `config.toml`, `data/keys.json` and the SSH key file – all
   git-ignored, never in the repository.
-- `data/keys.json` and `data/usage.json` should be read-restricted
-  (`chmod 600`); they are the only long-lived secrets/statistics on disk.
+- `data/keys.json`, `data/access_links.json` and `data/usage.json` should be
+  read-restricted (`chmod 600`); they are the only long-lived
+  secrets/statistics on disk.
+- Access links are web-only, expiring, revocable logins (salted hashes, see
+  "Access links" above). They trade a bit of security for convenience: the
+  link itself is the credential. Turn them off with `proxy.access_links = false`.
 - Tailscale/LAN is the intended perimeter; no public TLS is required, but add
   one if you expose the port publicly (e.g. `tailscale serve` puts HTTPS in
   front for free).

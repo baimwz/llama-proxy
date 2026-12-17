@@ -62,7 +62,15 @@ async def keys_create(request: web.Request) -> web.Response:
 async def keys_list(_request: web.Request) -> web.Response:
     if not _master(_request):
         return err("master API key required", 403)
-    return web.json_response({"users": [vars(u) for u in _keys(_request).list()]})
+    links = _request.app["access_links"]
+    return web.json_response(
+        {
+            "users": [
+                {**vars(u), "access_links": len(links.active(u.name))}
+                for u in _keys(_request).list()
+            ]
+        }
+    )
 
 
 async def keys_update(request: web.Request) -> web.Response:
@@ -96,7 +104,18 @@ async def keys_remove(request: web.Request) -> web.Response:
         _keys(request).remove(name)
     except KeyError:
         return err(f"unknown user {name!r}", 404)
+    # links are bound to the key anyway; drop the records as well
+    request.app["access_links"].revoke_user(name.strip().lower())
     return web.Response(status=204)
+
+
+async def access_links_revoke(request: web.Request) -> web.Response:
+    """DELETE: revoke all access links ("Zugangslinks") of one user."""
+    if not _master(request):
+        return err("master API key required", 403)
+    name = request.match_info["name"].strip().lower()
+    n = request.app["access_links"].revoke_user(name)
+    return web.json_response({"user": name, "revoked": n})
 
 
 async def wake_server(request: web.Request) -> web.Response:
@@ -207,6 +226,7 @@ def setup(app: web.Application) -> None:
     app.router.add_get("/admin/keys", keys_list)
     app.router.add_patch("/admin/keys/{name}", keys_update)
     app.router.add_delete("/admin/keys/{name}", keys_remove)
+    app.router.add_delete("/admin/access-links/{name}", access_links_revoke)
     app.router.add_get("/admin/usage", usage_view)
     app.router.add_post("/admin/wake", wake_server)
     app.router.add_post("/admin/maintenance", maintenance_set)

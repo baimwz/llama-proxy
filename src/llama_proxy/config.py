@@ -27,6 +27,12 @@ class ProxyConfig:
     # never in code defaults.
     lan_prefix: str = ""
     lan_fallback_user: str = ""
+    # Access links ("Zugangslinks", see access_links.py): a user logged in
+    # with their own API key can create a link <page>/#a=<token> that logs
+    # a browser into the personal web page (web only - not the API, not
+    # admin). false = no button, no new links, existing links are rejected.
+    access_links: bool = True
+    access_link_ttl_days: int = 30  # 1-365
 
 
 @dataclass
@@ -275,6 +281,10 @@ class Config:
             raise ConfigError("scheduler.conv_state_max must be >= 1")
         if not 1 <= self.proxy.listen_port <= 65535:
             raise ConfigError("proxy.listen_port out of range")
+        if not isinstance(self.proxy.access_links, bool):
+            raise ConfigError("proxy.access_links must be true or false")
+        if not 1 <= self.proxy.access_link_ttl_days <= 365:
+            raise ConfigError("proxy.access_link_ttl_days must be 1-365")
         if not 0 <= self.users.default_priority <= 10:
             raise ConfigError("users.default_priority must be 0-10")
         if not 0 <= self.users.default_max_priority <= 10:

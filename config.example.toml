@@ -15,6 +15,14 @@ sse_heartbeat_s = 15             # SSE keep-alive comment interval while booting
 # status/load pages keep working). Machine-specific -> set HERE, not in code.
 lan_prefix = ""
 lan_fallback_user = ""
+# Access links ("🔗 Zugangslink" on the personal page): a user logged in with
+# their own API key can create a link .../#a=<token> that logs a browser in
+# (web page only - not /v1, not /admin; the token sits in the URL fragment,
+# which is never sent to the server). Expires after access_link_ttl_days,
+# revocable by the user and via DELETE /admin/access-links/<name>.
+# false = feature off: no button, no new links, existing links are rejected.
+access_links = true
+access_link_ttl_days = 30        # 1-365
 
 [llm]
 # The LLM typically runs inside a Proxmox LXC container (e.g. LXC 100) -

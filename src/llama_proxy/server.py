@@ -8,6 +8,7 @@ from pathlib import Path
 from aiohttp import web
 
 from . import __version__
+from .access_links import AccessLinkStore
 from .auth import Auth
 from .billing import CostLedger, PaymentBook, QuotaService
 from .config import Config
@@ -73,7 +74,8 @@ def create_app(cfg: Config) -> web.Application:
         app["usage"]._on_energy = ledger.record
 
     app["limiter"] = RateLimiter()
-    app["auth"] = Auth(app["keys"], app["limiter"], app["usage"])
+    app["access_links"] = AccessLinkStore(Path(cfg.usage.data_dir) / "access_links.json")
+    app["auth"] = Auth(app["keys"], app["limiter"], app["usage"], app["access_links"])
     # llama.cpp server console log (opt-in via [logs] enabled = true): polled
     # via SSH from the Proxmox host, shown in the admin UI, written to a file
     if cfg.logs.enabled:

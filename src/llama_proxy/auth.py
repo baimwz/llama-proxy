@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from aiohttp import web
 
+from .access_links import AccessLinkStore
 from .keys import KeyStore, UserKey
 from .ratelimit import RateLimiter
 from .timeutil import local_midnight_ts
@@ -22,6 +23,9 @@ class Identity:
     name: str
     master: bool = False
     key: UserKey | None = None
+    # logged in via an access link (web page only, see access_links.py)
+    via_link: bool = False
+    link_expires_at: float | None = None
 
 
 def token_from_header(header: str) -> str:
@@ -29,10 +33,17 @@ def token_from_header(header: str) -> str:
 
 
 class Auth:
-    def __init__(self, keys: KeyStore, limiter: RateLimiter, usage: UsageTracker) -> None:
+    def __init__(
+        self,
+        keys: KeyStore,
+        limiter: RateLimiter,
+        usage: UsageTracker,
+        links: AccessLinkStore | None = None,
+    ) -> None:
         self._keys = keys
         self._limiter = limiter
         self._usage = usage
+        self._links = links
 
     def auth_required(self, master_key: str) -> bool:
         """Auth is required once any key (master or user) is configured."""
@@ -53,6 +64,26 @@ class Auth:
         if user is None or user.disabled:
             return None
         return Identity(name=user.name, master=False, key=user)
+
+    def resolve_access_link(self, token: str) -> Identity | None:
+        """Resolve an access-link token (web page only) to an identity.
+
+        Valid only while the issuing user key still exists unchanged and is
+        not disabled - removing/re-creating the user invalidates its links.
+        Never grants master rights.
+        """
+        if self._links is None:
+            return None
+        link = self._links.lookup(token)
+        if link is None:
+            return None
+        self._keys.reload_if_changed()
+        user = self._keys.get(link.user)
+        if user is None or user.disabled or user.prefix != link.key_prefix:
+            return None
+        return Identity(
+            name=user.name, key=user, via_link=True, link_expires_at=link.expires_at
+        )
 
     def rate_limit_error(self, ident: Identity, est_tokens: int) -> tuple[bool, int]:
         """Check the per-hour and per-day limits.
